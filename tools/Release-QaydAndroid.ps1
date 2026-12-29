@@ -1,4 +1,4 @@
-# Signs a Qayd Android APK release with the shared ECDSA P-256 private key (IEEE P1363)
+﻿# Signs a Qayd Android APK release with the shared ECDSA P-256 private key (IEEE P1363)
 # ready to upload to https://github.com/qayd-guard/Qayd.app/releases
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\Release-QaydAndroid.ps1 -Version "2.2.0" -VersionCode 4 -ApkPath "app\build\outputs\apk\debug\app-debug.apk" -Notes "تحديثات جديدة"
@@ -7,11 +7,15 @@ param(
     [Parameter(Mandatory=$true)][int]$VersionCode,
     [Parameter(Mandatory=$true)][string]$ApkPath,
     [string]$Notes = "تحديثات وتحسينات عامة لتطبيق قَيد للأندرويد.",
+    [string]$NotesFile = "",
     [string]$PrivateKeyPath = "C:\Users\aseel\Desktop\برنامج قيد\secrets\qayd_update_private.key"
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+if (-not [string]::IsNullOrWhiteSpace($NotesFile) -and (Test-Path $NotesFile)) {
+    $Notes = [System.IO.File]::ReadAllText($NotesFile, [System.Text.Encoding]::UTF8)
+}
 if (-not (Test-Path $PrivateKeyPath)) {
     throw "Missing signing private key: $PrivateKeyPath"
 }

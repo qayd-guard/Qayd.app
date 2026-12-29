@@ -1,7 +1,13 @@
 # Keep manifest-declared components and data serialization safe
+-keep public class com.qayd.android.QaydApplication
 -keep public class com.qayd.android.receiver.QaydDeviceAdminReceiver
 -keep public class com.qayd.android.service.QaydAccessibilityService
--keep public class com.qayd.android.service.QaydDnsVpnService
+-keep public class com.qayd.android.service.QaydFirebaseMessagingService
 -keep public class com.qayd.android.receiver.QaydBootReceiver
 -keep public class com.qayd.android.receiver.QaydPackageReceiver
 -keep public class com.qayd.android.service.QaydHealthWorker
+-keep public class androidx.core.content.FileProvider
+-keep class org.ahocorasick.** { *; }
+-keep class com.qayd.android.core.model.** { *; }
+-keep class com.qayd.android.core.security.UpdateStatus { *; }
+-dontwarn org.ahocorasick.**
