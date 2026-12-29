@@ -1,0 +1,1191 @@
+package com.qayd.android.ui
+
+import android.app.Application
+import android.content.Intent
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.qayd.android.QaydApplication
+import com.qayd.android.core.cloud.IncomingApprovalRequest
+import com.qayd.android.core.cloud.PartnerOverview
+import com.qayd.android.core.cloud.SupabaseClient
+import com.qayd.android.core.cloud.SupabaseConfig
+import com.qayd.android.core.model.AccountabilityMode
+import com.qayd.android.core.model.AppKeywordException
+import com.qayd.android.core.model.AppRole
+import com.qayd.android.core.model.BlockLogEntry
+import com.qayd.android.core.model.DomainKeywordException
+import com.qayd.android.core.model.DomainRules
+import com.qayd.android.core.model.ExceptionMode
+import com.qayd.android.core.model.FocusSchedule
+import com.qayd.android.core.model.KeywordMatchMode
+import com.qayd.android.core.model.KeywordMatcher
+import com.qayd.android.core.model.KeywordRule
+import com.qayd.android.core.model.KeywordRuleGuard
+import com.qayd.android.core.model.KeywordScopeMode
+import com.qayd.android.core.model.PendingChallenge
+import com.qayd.android.core.model.QaydConfig
+import com.qayd.android.core.security.AndroidUpdateManager
+import com.qayd.android.core.security.ClockGuard
+import com.qayd.android.core.security.CryptoPrimitives
+import com.qayd.android.core.security.DeviceAdminPolicyHelper
+import com.qayd.android.core.security.KeystoreCrypto
+import com.qayd.android.core.security.UpdateStatus
+import com.qayd.android.service.QaydAccessibilityService
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+data class InstalledAppItem(val packageName: String, val label: String)
+
+data class HealthState(
+    val accessibilityEnabled: Boolean = false,
+    val deviceAdminActive: Boolean = false,
+    val deviceOwnerActive: Boolean = false,
+    val overlayAllowed: Boolean = false,
+    val batteryIgnored: Boolean = false,
+    val lockArmed: Boolean = false,
+    val hasRecoveryCode: Boolean = false,
+    val blocklistCount: Int = 0,
+    val uninstallLockRemainingSec: Long = 0L
+)
+
+class QaydViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as QaydApplication
+    private val store = app.configStore
+    private val cloud = app.partnerCloudManager
+    private val accountability = app.accountabilityManager
+
+    val config: StateFlow<QaydConfig> = store.config
+    val pending: StateFlow<List<PendingChallenge>> = store.pending
+    val logs: StateFlow<List<BlockLogEntry>> = store.logs
+
+    private val _partnerOverview = MutableStateFlow(PartnerOverview(ok = false))
+    val partnerOverview: StateFlow<PartnerOverview> = _partnerOverview.asStateFlow()
+
+    private val _health = MutableStateFlow(HealthState())
+    val health: StateFlow<HealthState> = _health.asStateFlow()
+
+    private val _toast = MutableStateFlow<String?>(null)
+    val toast: StateFlow<String?> = _toast.asStateFlow()
+
+    private val _busy = MutableStateFlow(false)
+    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+
+    private val _installedApps = MutableStateFlow<List<InstalledAppItem>>(emptyList())
+    val installedApps: StateFlow<List<InstalledAppItem>> = _installedApps.asStateFlow()
+
+    private val _updateStatus = MutableStateFlow(UpdateStatus())
+    val updateStatus: StateFlow<UpdateStatus> = _updateStatus.asStateFlow()
+
+    private val _showUpdateDialog = MutableStateFlow(false)
+    val showUpdateDialog: StateFlow<Boolean> = _showUpdateDialog.asStateFlow()
+
+    init {
+        refreshHealth()
+        loadInstalledApps()
+        checkForAppUpdate(silent = true)
+    }
+
+    fun openUpdateDialog() {
+        _showUpdateDialog.value = true
+    }
+
+    fun dismissUpdateDialog() {
+        _showUpdateDialog.value = false
+    }
+
+    fun checkForAppUpdate(silent: Boolean = false) {
+        val current = _updateStatus.value
+        if (current.checking || current.downloading) {
+            if (!silent) _showUpdateDialog.value = true
+            return
+        }
+        if (!silent && current.readyToInstall && current.downloadedApkPath.isNotBlank() && File(current.downloadedApkPath).exists()) {
+            _showUpdateDialog.value = true
+            return
+        }
+        viewModelScope.launch {
+            _updateStatus.value = current.copy(checking = true, error = "")
+            val result = AndroidUpdateManager.checkForUpdate()
+            _updateStatus.value = result
+            if (!silent) {
+                when {
+                    result.updateAvailable && result.verified -> _showUpdateDialog.value = true
+                    result.error.isNotBlank() -> showToast(result.error)
+                    else -> showToast("أنت تستخدم أحدث إصدار من قَيد (${result.currentVersion}) ✓")
+                }
+            }
+        }
+    }
+
+    fun installAvailableUpdate() {
+        val current = _updateStatus.value
+        if (current.downloading) return
+        if (current.readyToInstall && current.downloadedApkPath.isNotBlank()) {
+            val cached = File(current.downloadedApkPath)
+            if (cached.exists()) {
+                val launched = runCatching { AndroidUpdateManager.launchApkInstaller(app, cached) }.getOrDefault(false)
+                if (!launched) {
+                    showToast("اسمح لتطبيق قَيد بتثبيت التطبيقات ثم اضغط «تثبيت التحديث الآن».")
+                } else {
+                    _showUpdateDialog.value = false
+                }
+                return
+            }
+        }
+        if (!current.updateAvailable || !current.verified) {
+            checkForAppUpdate(silent = false)
+            return
+        }
+        viewModelScope.launch {
+            _updateStatus.value = current.copy(downloading = true, progressPct = 0, error = "")
+            val (apkFile, err) = AndroidUpdateManager.downloadAndVerifyApk(app, current) { pct ->
+                _updateStatus.value = _updateStatus.value.copy(progressPct = pct)
+            }
+            if (apkFile == null) {
+                _updateStatus.value = _updateStatus.value.copy(
+                    downloading = false,
+                    progressPct = 0,
+                    error = err.ifBlank { "تعذّر تنزيل التحديث." }
+                )
+                return@launch
+            }
+            _updateStatus.value = _updateStatus.value.copy(
+                downloading = false,
+                readyToInstall = true,
+                progressPct = 100,
+                downloadedApkPath = apkFile.absolutePath,
+                error = ""
+            )
+            val launched = runCatching { AndroidUpdateManager.launchApkInstaller(app, apkFile) }.getOrDefault(false)
+            if (!launched) {
+                showToast("فعّل خيار «السماح بتثبيت التطبيقات» لقَيد ثم اضغط «تثبيت التحديث الآن».")
+            } else {
+                _showUpdateDialog.value = false
+            }
+        }
+    }
+
+    fun showToast(msg: String) {
+        _toast.value = msg
+    }
+
+    fun clearToast() {
+        _toast.value = null
+    }
+
+    fun refreshHealth() {
+        val ctx = app.applicationContext
+        val cfg = store.get()
+        val pm = ctx.getSystemService(PowerManager::class.java)
+        val uninstallRem = if (ClockGuard.isUninstallProtectionActive(
+                ctx,
+                cfg.uninstallProtectionStartedAtMs,
+                cfg.uninstallProtectionExpireAtMs,
+                cfg.uninstallProtectionElapsedAtStartMs,
+                cfg.uninstallProtectionBootCount,
+                lastTrustedWallEpochSec = cfg.lastTrustedWallEpochSec
+            )
+        ) {
+            ((cfg.uninstallProtectionExpireAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+        } else 0L
+
+        val accEnabled = QaydAccessibilityService.isConnected ||
+            DomainRules.isAccessibilityEnabledAccurate(ctx, "QaydAccessibilityService")
+
+        _health.value = HealthState(
+            accessibilityEnabled = accEnabled,
+            deviceAdminActive = DeviceAdminPolicyHelper.isDeviceAdminActive(ctx),
+            deviceOwnerActive = DeviceAdminPolicyHelper.isDeviceOwner(ctx),
+            overlayAllowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(ctx),
+            batteryIgnored = pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true,
+            lockArmed = accountability.isLockArmed(),
+            hasRecoveryCode = accountability.hasRecoveryCode(),
+            blocklistCount = app.blocklistUpdater.getDomainCount(),
+            uninstallLockRemainingSec = uninstallRem
+        )
+    }
+
+    fun loadInstalledApps() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val pm = app.packageManager
+            val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val launcherApps = pm.queryIntentActivities(mainIntent, 0)
+                .mapNotNull { ri ->
+                    val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+                    if (pkg == app.packageName) return@mapNotNull null
+                    val label = ri.loadLabel(pm).toString()
+                    InstalledAppItem(pkg, label)
+                }
+            // Always include Settings so user can easily target Settings in KeywordRules!
+            val settingsItem = InstalledAppItem("com.android.settings", "الإعدادات (Settings)")
+            val items = (launcherApps + settingsItem)
+                .distinctBy { it.packageName }
+                .sortedBy { it.label.lowercase() }
+            _installedApps.value = items
+        }
+    }
+
+    // ---------- Free UI & hardening actions ----------
+
+    fun toggleTheme() {
+        store.updateConfig { it.copy(darkTheme = !it.darkTheme) }
+    }
+
+    fun completeOnboarding() {
+        store.updateConfig { it.copy(onboardingCompleted = true) }
+    }
+
+    fun updateMotivationalMessage(msg: String) {
+        store.updateConfig { it.copy(motivationalMessage = msg.trim()) }
+        showToast("تم حفظ العبارة التحفيزية.")
+    }
+
+    fun setShowBlockScreen(show: Boolean) {
+        store.updateConfig { it.copy(showBlockScreen = show) }
+    }
+
+    fun setRedirectUrl(url: String) {
+        store.updateConfig { it.copy(redirectUrlOnBlock = url.trim()) }
+        showToast("تم حفظ رابط إعادة التوجيه.")
+    }
+
+    fun setCountdownSeconds(sec: Int) {
+        store.updateConfig { it.copy(blockScreenCountdownSeconds = sec.coerceIn(0, 10)) }
+    }
+
+    fun setFocusDefaultMinutes(mins: Int) {
+        val m = mins.coerceIn(1, 1440)
+        store.updateConfig { it.copy(focusDefaultMinutes = m) }
+        showToast("تم ضبط مدة التركيز على $m دقيقة.")
+    }
+
+    fun enableDeepFocusNow() {
+        val cfg = store.get()
+        val until = ClockGuard.nowEpochSec() + cfg.focusDefaultMinutes.coerceIn(1, 1440) * 60L
+        store.updateConfig { it.copy(focusModeForceEnabled = true, focusActiveUntilEpochSec = until) }
+        showToast("تم تفعيل التركيز العميق لمدة ${cfg.focusDefaultMinutes} دقيقة.")
+    }
+
+    // ---------- Unified KeywordRule CRUD (tightening = FREE; loosening = Partner approval!) ----------
+
+    fun addOrUpdateKeywordRule(rule: KeywordRule) {
+        val clean = rule.keyword.trim()
+        if (clean.length < 2) {
+            showToast("أدخل كلمة من حرفين على الأقل.")
+            return
+        }
+        val normalizedRule = rule.copy(keyword = clean)
+        val existing = store.get().keywordRules.firstOrNull { it.id == normalizedRule.id }
+
+        if (existing == null || !accountability.isLockArmed() || !isRuleLoosening(existing, normalizedRule)) {
+            store.updateConfig { c ->
+                val others = c.keywordRules.filterNot { it.id == normalizedRule.id }
+                c.copy(keywordRules = listOf(normalizedRule) + others)
+            }
+            showToast(if (existing == null) "تمت إضافة قاعدة الكلمة فوراً." else "تم تحديث قاعدة الكلمة.")
+            return
+        }
+
+        requestPartnerAction(
+            action = "UPDATE_RULE",
+            detail = "تخفيف قاعدة الكلمة: «${existing.keyword}»",
+            targetJson = ruleToJson(normalizedRule).toString()
+        )
+    }
+
+    internal fun isRuleLoosening(old: KeywordRule, updated: KeywordRule): Boolean =
+        KeywordRuleGuard.isLoosening(old, updated)
+
+    fun requestToggleKeywordRule(rule: KeywordRule, enable: Boolean) {
+        if (enable || !accountability.isLockArmed()) {
+            store.updateConfig { c ->
+                c.copy(keywordRules = c.keywordRules.map { if (it.id == rule.id) it.copy(enabled = enable) else it })
+            }
+            return
+        }
+        requestPartnerAction(
+            action = "DISABLE_RULE",
+            detail = "إيقاف قاعدة الكلمة: «${rule.keyword}»",
+            targetJson = JSONObject().put("id", rule.id).toString()
+        )
+    }
+
+    fun requestDeleteKeywordRule(rule: KeywordRule) {
+        if (!accountability.isLockArmed()) {
+            store.updateConfig { c ->
+                c.copy(keywordRules = c.keywordRules.filterNot { it.id == rule.id })
+            }
+            showToast("تم حذف القاعدة.")
+            return
+        }
+        requestPartnerAction(
+            action = "DELETE_RULE",
+            detail = "حذف قاعدة الكلمة: «${rule.keyword}»",
+            targetJson = JSONObject().put("id", rule.id).toString()
+        )
+    }
+
+    fun selectAppRole(role: AppRole) {
+        store.updateConfig {
+            it.copy(
+                appRole = role,
+                onboardingCompleted = if (role == AppRole.PARTNER_ONLY) true else it.onboardingCompleted
+            )
+        }
+        refreshHealth()
+    }
+
+    fun upgradePartnerOnlyToBoth() {
+        store.updateConfig {
+            it.copy(appRole = AppRole.BOTH, onboardingCompleted = false)
+        }
+        refreshHealth()
+        showToast("يمكنك الآن تفعيل أذونات حماية هذا الهاتف أيضاً.")
+    }
+
+    fun addDomainImmediate(domain: String) {
+        val norm = DomainRules.normalizeHost(domain)
+        if (!norm.contains('.')) {
+            showToast("أدخل نطاقاً صحيحاً مثل example.com")
+            return
+        }
+        if (SupabaseConfig.isProtectedCloudHost(norm)) {
+            showToast("لا يمكن حظر نطاق خدمة موافقات قَيد.")
+            return
+        }
+        store.updateConfig { it.copy(blockedDomains = (it.blockedDomains + norm).distinct()) }
+        showToast("تم حظر الموقع فوراً: $norm")
+    }
+
+    fun addBlockedAppImmediate(pkg: String) {
+        if (pkg.isBlank() || pkg in DomainRules.PROTECTED_SYSTEM_PACKAGES) return
+        store.updateConfig { it.copy(blockedApps = (it.blockedApps + pkg).distinct()) }
+        showToast("تم حظر التطبيق فوراً.")
+    }
+
+    fun addAllowedBrowserImmediate(pkg: String) {
+        if (pkg.isBlank()) return
+        store.updateConfig { it.copy(allowedBrowsers = (it.allowedBrowsers + pkg).distinct()) }
+        showToast("تمت إضافة المتصفح للقائمة المسموح بها.")
+    }
+
+    fun addFocusScheduleImmediate(schedule: FocusSchedule) {
+        store.updateConfig { it.copy(focusSchedules = it.focusSchedules + schedule) }
+        showToast("تم إضافة جدول التركيز: ${schedule.name}")
+    }
+
+    fun enableFocusSchedule(id: String) {
+        store.updateConfig { cfg ->
+            cfg.copy(focusSchedules = cfg.focusSchedules.map { if (it.id == id) it.copy(enabled = true) else it })
+        }
+    }
+
+    fun updateAdultBlocklist() {
+        viewModelScope.launch {
+            _busy.value = true
+            val res = app.blocklistUpdater.updateFromStevenBlack()
+            _busy.value = false
+            refreshHealth()
+            if (res.ok) showToast("تم تحديث قاعدة المواقع: ${res.domainCount} نطاقاً محظوراً.")
+            else showToast("تعذّر تحديث القائمة: ${res.error}")
+        }
+    }
+
+    fun clearLogs() {
+        store.clearLogs()
+        showToast("تم مسح السجل المحلي.")
+    }
+
+    fun startUninstallProtection(days: Int) {
+        val d = days.coerceIn(1, 365)
+        val now = System.currentTimeMillis()
+        store.updateConfig {
+            it.copy(
+                uninstallProtectionDays = d,
+                uninstallProtectionStartedAtMs = now,
+                uninstallProtectionExpireAtMs = now + d * 86_400_000L,
+                uninstallProtectionElapsedAtStartMs = ClockGuard.elapsedMs(),
+                uninstallProtectionBootCount = ClockGuard.currentBootCount(app)
+            )
+        }
+        DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
+        refreshHealth()
+        showToast("تم تفعيل مؤقت حماية الإلغاء لمدة $d يوم.")
+    }
+
+    // ---------- Strictness-gated toggles ----------
+
+    fun setBoolToggle(field: String, newValue: Boolean, labelAr: String) {
+        if (!newValue && field == "strictTamperLock" && !accountability.isLockArmed() && accountability.isUninstallTimerLocked()) {
+            showToast("لا يمكن تعطيل الحماية القصوى أثناء سريان مؤقت حماية الإلغاء.")
+            return
+        }
+        if (newValue || !accountability.isLockArmed()) {
+            applyBoolToggle(field, newValue)
+            DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
+            refreshHealth()
+            return
+        }
+        requestPartnerAction(
+            action = "DISABLE_FLAG",
+            detail = "تعطيل: $labelAr",
+            targetJson = JSONObject().put("field", field).put("value", false).toString()
+        )
+    }
+
+    private fun applyBoolToggle(field: String, value: Boolean) {
+        store.updateConfig { c ->
+            when (field) {
+                "blockAdultSites" -> c.copy(blockAdultSites = value)
+                "enforceSafeSearch" -> c.copy(enforceSafeSearch = value)
+                "blockImageVideoSearch" -> c.copy(blockImageVideoSearch = value)
+                "blockWhileTyping" -> c.copy(blockWhileTyping = value)
+                "blockYouTubeShorts" -> c.copy(blockYouTubeShorts = value)
+                "blockInstagramReels" -> c.copy(blockInstagramReels = value)
+                "blockInstagramSearch" -> c.copy(blockInstagramSearch = value)
+                "blockFacebookReels" -> c.copy(blockFacebookReels = value)
+                "blockTikTok" -> c.copy(blockTikTok = value)
+                "blockSnapchatStories" -> c.copy(blockSnapchatStories = value)
+                "blockWhatsAppChannels" -> c.copy(blockWhatsAppChannels = value)
+                "blockTelegramSearch" -> c.copy(blockTelegramSearch = value)
+                "blockUnsupportedBrowsers" -> c.copy(blockUnsupportedBrowsers = value)
+                "blockNewApps" -> {
+                    val approved = if (value) {
+                        runCatching {
+                            app.packageManager.getInstalledApplications(0).map { it.packageName }
+                        }.getOrDefault(_installedApps.value.map { it.packageName }).distinct()
+                    } else c.approvedApps
+                    c.copy(blockNewApps = value, approvedApps = approved)
+                }
+                "strictTamperLock" -> c.copy(strictTamperLock = value)
+                "notifyPartnerOnTamper" -> c.copy(notifyPartnerOnTamper = value)
+                "focusModeForceEnabled" -> c.copy(
+                    focusModeForceEnabled = value,
+                    focusActiveUntilEpochSec = if (value) c.focusActiveUntilEpochSec else 0L
+                )
+                "blockAdbWhenDeviceOwner" -> c.copy(blockAdbWhenDeviceOwner = value)
+                "blockUninstallOtherAppsWhenDeviceOwner" -> c.copy(blockUninstallOtherAppsWhenDeviceOwner = value)
+                else -> c
+            }
+        }
+    }
+
+    fun requestRemoveDomain(domain: String) {
+        if (!accountability.isLockArmed()) {
+            store.updateConfig { it.copy(blockedDomains = it.blockedDomains.filterNot { d -> d == domain }) }
+            return
+        }
+        requestPartnerAction("REMOVE_DOMAIN", "إزالة موقع محظور: $domain", JSONObject().put("value", domain).toString())
+    }
+
+    fun requestRemoveApp(pkg: String) {
+        if (!accountability.isLockArmed()) {
+            store.updateConfig { it.copy(blockedApps = it.blockedApps.filterNot { p -> p == pkg }) }
+            return
+        }
+        requestPartnerAction("REMOVE_APP", "إزالة تطبيق محظور: $pkg", JSONObject().put("value", pkg).toString())
+    }
+
+    fun requestRemoveAllowedBrowser(pkg: String) {
+        if (!accountability.isLockArmed()) {
+            store.updateConfig { it.copy(allowedBrowsers = it.allowedBrowsers.filterNot { p -> p == pkg }) }
+            return
+        }
+        requestPartnerAction("REMOVE_BROWSER", "إزالة متصفح مسموح: $pkg", JSONObject().put("value", pkg).toString())
+    }
+
+    fun requestAddDomainException(ex: DomainKeywordException) {
+        if (!accountability.isLockArmed()) {
+            store.updateConfig { it.copy(domainExceptions = it.domainExceptions + ex) }
+            showToast("تمت إضافة استثناء الموقع الشامل.")
+            return
+        }
+        val payload = JSONObject()
+            .put("domain", ex.domain)
+            .put("mode", ex.mode.name)
+            .put("keywords", JSONArray(ex.keywords))
+        requestPartnerAction("ADD_DOMAIN_EX", "إضافة استثناء شامل للموقع: ${ex.domain}", payload.toString())
+    }
+
+    fun requestRemoveDomainException(domain: String) {
+        store.updateConfig { it.copy(domainExceptions = it.domainExceptions.filterNot { e -> e.domain == domain }) }
+        showToast("تم حذف استثناء الموقع.")
+    }
+
+    fun requestAddAppException(ex: AppKeywordException) {
+        if (!accountability.isLockArmed()) {
+            store.updateConfig { it.copy(appExceptions = it.appExceptions + ex) }
+            showToast("تمت إضافة استثناء التطبيق الشامل.")
+            return
+        }
+        val payload = JSONObject()
+            .put("packageName", ex.packageName)
+            .put("label", ex.label)
+            .put("mode", ex.mode.name)
+            .put("keywords", JSONArray(ex.keywords))
+        requestPartnerAction("ADD_APP_EX", "إضافة استثناء شامل للتطبيق: ${ex.label.ifBlank { ex.packageName }}", payload.toString())
+    }
+
+    fun requestRemoveAppException(pkg: String) {
+        store.updateConfig { it.copy(appExceptions = it.appExceptions.filterNot { e -> e.packageName == pkg }) }
+        showToast("تم حذف استثناء التطبيق.")
+    }
+
+    fun requestDisableFocusSchedule(id: String, name: String) {
+        if (!accountability.isLockArmed()) {
+            store.updateConfig { cfg ->
+                cfg.copy(focusSchedules = cfg.focusSchedules.map { if (it.id == id) it.copy(enabled = false) else it })
+            }
+            return
+        }
+        requestPartnerAction("DISABLE_SCHEDULE", "إيقاف جدول التركيز: $name", JSONObject().put("id", id).toString())
+    }
+
+    fun requestDeleteFocusSchedule(id: String, name: String, enabled: Boolean = true) {
+        if (!enabled || !accountability.isLockArmed()) {
+            store.updateConfig { cfg -> cfg.copy(focusSchedules = cfg.focusSchedules.filterNot { it.id == id }) }
+            showToast("تم حذف جدول التركيز.")
+            return
+        }
+        requestPartnerAction("DELETE_SCHEDULE", "حذف جدول التركيز: $name", JSONObject().put("id", id).toString())
+    }
+
+    fun requestUninstall() {
+        if (accountability.isLockArmed()) {
+            requestPartnerAction("UNINSTALL", "فك الحماية القصوى وإزالة تطبيق قَيد بالكامل")
+            return
+        }
+        viewModelScope.launch {
+            _busy.value = true
+            val trustedNow = withContext(Dispatchers.IO) { ClockGuard.fetchTrustedNetworkEpochSec() }
+            _busy.value = false
+            if (accountability.isUninstallTimerLocked(trustedNow)) {
+                val cfg = store.get()
+                val nowMs = (trustedNow ?: ClockGuard.nowEpochSec()) * 1000L
+                val remSec = ((cfg.uninstallProtectionExpireAtMs - nowMs) / 1000L).coerceAtLeast(1L)
+                showToast("مؤقت حماية الإلغاء ما زال نشطاً (${com.qayd.android.core.security.AccountabilityManager.formatDuration(remSec)} متبقية).")
+                return@launch
+            }
+            store.updateConfig {
+                it.copy(
+                    strictTamperLock = false,
+                    protectionEnabled = false,
+                    uninstallProtectionDays = 0,
+                    uninstallProtectionStartedAtMs = 0L,
+                    uninstallProtectionExpireAtMs = 0L
+                )
+            }
+            DeviceAdminPolicyHelper.releaseAllLocksForUninstall(app)
+            refreshHealth()
+            showToast("تم فك الحماية — يمكنك الآن إلغاء تثبيت قَيد من إعدادات النظام.")
+        }
+    }
+
+    private fun requestPartnerAction(action: String, detail: String, targetJson: String = "") {
+        viewModelScope.launch {
+            _busy.value = true
+            val res = accountability.createChallenge(action, detail, targetJson)
+            _busy.value = false
+            showToast(res.message)
+        }
+    }
+
+    fun verifyChallenge(requestId: String, code: String) {
+        viewModelScope.launch {
+            _busy.value = true
+            val trustedNow = withContext(Dispatchers.IO) { ClockGuard.fetchTrustedNetworkEpochSec() }
+            val res = withContext(Dispatchers.IO) { accountability.verifyAndConsume(requestId, code, trustedNow) }
+            _busy.value = false
+            if (!res.ok || res.challenge == null) {
+                if (res.error.contains("5 محاولات")) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        accountability.sendTamperAlert("تم رصد 5 محاولات خاطئة متتالية لإدخال رمز الموافقة وتم قفل التحقق لمدة 15 دقيقة.")
+                    }
+                }
+                showToast(res.error)
+                return@launch
+            }
+            executeApprovedChallenge(res.challenge)
+        }
+    }
+
+    fun useRecoveryCode(code: String) {
+        viewModelScope.launch {
+            _busy.value = true
+            val trustedNow = withContext(Dispatchers.IO) { ClockGuard.fetchTrustedNetworkEpochSec() }
+            val (ok, err) = withContext(Dispatchers.IO) { accountability.verifyAndConsumeRecoveryCode(code, trustedNow) }
+            _busy.value = false
+            if (!ok) {
+                if (err.contains("5 محاولات")) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        accountability.sendTamperAlert("تم رصد 5 محاولات خاطئة متتالية لإدخال رمز الإنقاذ الاحتياطي وتم قفله 15 دقيقة.")
+                    }
+                }
+                showToast(err)
+                return@launch
+            }
+            val hadActiveLink = store.get().accountability.partnerLinkStatus == "active"
+            store.updateConfig {
+                it.copy(
+                    accountability = it.accountability.copy(
+                        isArmed = false,
+                        partnerLinkStatus = "none",
+                        partnerLinkId = "",
+                        partnerAccountEmail = "",
+                        partnerSignPubKeyHex = "",
+                        partnerKeyId = "",
+                        pendingRecoveryConsumedAlert = hadActiveLink,
+                        failedVerifyAttempts = 0,
+                        verifyLockoutUntilEpochSec = 0L
+                    )
+                )
+            }
+            store.savePending(emptyList())
+            if (hadActiveLink) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        cloud.notifyRecoveryConsumed()
+                        store.updateConfig {
+                            it.copy(accountability = it.accountability.copy(pendingRecoveryConsumedAlert = false))
+                        }
+                    }
+                }
+            }
+            refreshHealth()
+            showToast("تم قبول رمز الإنقاذ (يُستخدم مرة واحدة فقط) وفك ارتباط الشريك لإعادة الإعداد.")
+        }
+    }
+
+    fun cancelChallenge(requestId: String) {
+        val wasMobile = store.get().accountability.mode == AccountabilityMode.MOBILE_APP
+        accountability.cancelChallenge(requestId)
+        if (wasMobile) {
+            viewModelScope.launch(Dispatchers.IO) { cloud.cancelRequestFromThisAndroid(requestId) }
+        }
+        showToast("تم إلغاء الطلب المعلّق.")
+    }
+
+    private fun executeApprovedChallenge(ch: PendingChallenge) {
+        val obj = runCatching { JSONObject(ch.targetJson) }.getOrDefault(JSONObject())
+        when (ch.action) {
+            "DISABLE_FLAG" -> {
+                applyBoolToggle(obj.optString("field"), false)
+                DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
+                showToast("تم تنفيذ الموافقة: ${ch.detail}")
+            }
+            "UPDATE_RULE" -> {
+                val updated = ruleFromJson(obj)
+                if (updated != null) {
+                    store.updateConfig { c ->
+                        val others = c.keywordRules.filterNot { it.id == updated.id }
+                        c.copy(keywordRules = listOf(updated) + others)
+                    }
+                    showToast("تم تعديل القاعدة بعد موافقة الشريك.")
+                }
+            }
+            "DISABLE_RULE" -> {
+                val id = obj.optString("id")
+                store.updateConfig { c ->
+                    c.copy(keywordRules = c.keywordRules.map { if (it.id == id) it.copy(enabled = false) else it })
+                }
+                showToast("تم إيقاف القاعدة بعد موافقة الشريك.")
+            }
+            "DELETE_RULE" -> {
+                val id = obj.optString("id")
+                store.updateConfig { c -> c.copy(keywordRules = c.keywordRules.filterNot { it.id == id }) }
+                showToast("تم حذف القاعدة بعد موافقة الشريك.")
+            }
+            "REMOVE_DOMAIN" -> {
+                val v = obj.optString("value")
+                store.updateConfig { it.copy(blockedDomains = it.blockedDomains.filterNot { d -> d == v }) }
+                showToast("تم حذف الموقع بعد موافقة الشريك.")
+            }
+            "REMOVE_APP" -> {
+                val v = obj.optString("value")
+                store.updateConfig { it.copy(blockedApps = it.blockedApps.filterNot { p -> p == v }) }
+                showToast("تم حذف التطبيق بعد موافقة الشريك.")
+            }
+            "REMOVE_BROWSER" -> {
+                val v = obj.optString("value")
+                store.updateConfig { it.copy(allowedBrowsers = it.allowedBrowsers.filterNot { p -> p == v }) }
+                showToast("تم تحديث المتصفحات المسموح بها.")
+            }
+            "ADD_DOMAIN_EX" -> {
+                val arr = obj.optJSONArray("keywords")
+                val kws = List(arr?.length() ?: 0) { arr!!.optString(it) }
+                val mode = runCatching { ExceptionMode.valueOf(obj.optString("mode")) }
+                    .getOrDefault(ExceptionMode.EXEMPT_SPECIFIC_KEYWORDS)
+                store.updateConfig {
+                    it.copy(domainExceptions = it.domainExceptions + DomainKeywordException(obj.optString("domain"), mode, kws))
+                }
+                showToast("تمت إضافة استثناء الموقع بعد موافقة الشريك.")
+            }
+            "ADD_APP_EX" -> {
+                val arr = obj.optJSONArray("keywords")
+                val kws = List(arr?.length() ?: 0) { arr!!.optString(it) }
+                val mode = runCatching { ExceptionMode.valueOf(obj.optString("mode")) }
+                    .getOrDefault(ExceptionMode.EXEMPT_SPECIFIC_KEYWORDS)
+                store.updateConfig {
+                    it.copy(
+                        appExceptions = it.appExceptions + AppKeywordException(
+                            obj.optString("packageName"), obj.optString("label"), mode, kws
+                        )
+                    )
+                }
+                showToast("تمت إضافة استثناء التطبيق بعد موافقة الشريك.")
+            }
+            "DISABLE_SCHEDULE" -> {
+                val id = obj.optString("id")
+                store.updateConfig { c ->
+                    c.copy(focusSchedules = c.focusSchedules.map { if (it.id == id) it.copy(enabled = false) else it })
+                }
+                showToast("تم إيقاف جدول التركيز.")
+            }
+            "DELETE_SCHEDULE" -> {
+                val id = obj.optString("id")
+                store.updateConfig { c -> c.copy(focusSchedules = c.focusSchedules.filterNot { it.id == id }) }
+                showToast("تم حذف جدول التركيز.")
+            }
+            "UNLINK_PARTNER" -> {
+                viewModelScope.launch(Dispatchers.IO) { cloud.unlinkProtectedDevice() }
+                store.updateConfig {
+                    it.copy(
+                        accountability = it.accountability.copy(
+                            isArmed = false,
+                            partnerLinkId = "",
+                            partnerLinkStatus = "none",
+                            partnerAccountEmail = "",
+                            partnerName = "",
+                            partnerSignPubKeyHex = "",
+                            partnerKeyId = "",
+                            recoveryCodeSaltHex = "",
+                            recoveryCodeHashHex = ""
+                        )
+                    )
+                }
+                showToast("تم فك ارتباط شريك الأمان بنجاح.")
+            }
+            "UNINSTALL" -> {
+                store.updateConfig {
+                    it.copy(
+                        strictTamperLock = false,
+                        protectionEnabled = false,
+                        uninstallProtectionDays = 0,
+                        uninstallProtectionStartedAtMs = 0L,
+                        uninstallProtectionExpireAtMs = 0L,
+                        accountability = it.accountability.copy(isArmed = false)
+                    )
+                }
+                DeviceAdminPolicyHelper.releaseAllLocksForUninstall(app)
+                showToast("تم فك جميع الأقفال بموافقة الشريك — يمكنك الآن إلغاء تثبيت قَيد.")
+            }
+        }
+        refreshHealth()
+    }
+
+    // ---------- Accountability Mode: Mobile App + Cloud Partner Hub ----------
+
+    fun loginAccount(email: String, password: String) {
+        val cleanEmail = email.trim().lowercase()
+        if (!cleanEmail.contains('@') || password.length < 6) {
+            showToast("أدخل بريداً صحيحاً وكلمة مرور من 6 خانات على الأقل.")
+            return
+        }
+        viewModelScope.launch {
+            _busy.value = true
+            val res = SupabaseClient.signIn(cleanEmail, password)
+            if (!res.ok) {
+                _busy.value = false
+                showToast(res.error)
+                return@launch
+            }
+            cloud.saveSessionAndSyncPartnerKey(res)
+            if (store.get().appRole != AppRole.PARTNER_ONLY) {
+                cloud.registerThisAndroidAsProtectedDevice(com.qayd.android.BuildConfig.VERSION_NAME)
+            }
+            _busy.value = false
+            refreshHealth()
+            refreshPartnerOverview()
+            showToast("تم تسجيل الدخول بنجاح ✓")
+        }
+    }
+
+    fun signUpAccount(email: String, password: String) {
+        val cleanEmail = email.trim().lowercase()
+        if (!cleanEmail.contains('@') || password.length < 6) {
+            showToast("أدخل بريداً صحيحاً وكلمة مرور من 6 خانات على الأقل.")
+            return
+        }
+        viewModelScope.launch {
+            _busy.value = true
+            val res = SupabaseClient.signUp(cleanEmail, password)
+            if (!res.ok) {
+                _busy.value = false
+                showToast(res.error)
+                return@launch
+            }
+            if (res.emailConfirmationRequired) {
+                _busy.value = false
+                showToast("تم إنشاء الحساب — أكّد بريدك الإلكتروني من الرسالة الواردة ثم سجّل الدخول.")
+                return@launch
+            }
+            cloud.saveSessionAndSyncPartnerKey(res)
+            if (store.get().appRole != AppRole.PARTNER_ONLY) {
+                cloud.registerThisAndroidAsProtectedDevice(com.qayd.android.BuildConfig.VERSION_NAME)
+            }
+            _busy.value = false
+            refreshHealth()
+            refreshPartnerOverview()
+            showToast("تم إنشاء الحساب وتسجيل الدخول ✓")
+        }
+    }
+
+    fun resetAccountPassword(email: String) {
+        val cleanEmail = email.trim().lowercase()
+        if (!cleanEmail.contains('@')) {
+            showToast("أدخل بريدك الإلكتروني أولاً.")
+            return
+        }
+        viewModelScope.launch {
+            _busy.value = true
+            val r = SupabaseClient.resetPassword(cleanEmail)
+            _busy.value = false
+            showToast(if (r.ok) "أرسلنا رابط إعادة تعيين كلمة المرور إلى بريدك." else r.error)
+        }
+    }
+
+    fun logoutAccount() {
+        val cfg = store.get()
+        if (accountability.isLockArmed() && cfg.accountability.mode == AccountabilityMode.MOBILE_APP) {
+            showToast("لا يمكن تسجيل الخروج أثناء قفل شريك الأمان — اطلب فك الارتباط أولاً.")
+            return
+        }
+        store.updateConfig {
+            it.copy(
+                accountability = it.accountability.copy(
+                    ownerAccountEmail = "",
+                    authAccessTokenEnc = "",
+                    authRefreshTokenEnc = "",
+                    deviceTokenEnc = "",
+                    supabaseDeviceUuid = "",
+                    myPartnerKeyId = "",
+                    needsKeyRotationPrompt = false,
+                    partnerLinkId = "",
+                    partnerLinkStatus = "none",
+                    partnerAccountEmail = "",
+                    partnerSignPubKeyHex = "",
+                    partnerKeyId = ""
+                )
+            )
+        }
+        _partnerOverview.value = PartnerOverview(ok = false)
+        refreshHealth()
+        showToast("تم تسجيل الخروج.")
+    }
+
+    fun refreshPartnerOverview() {
+        viewModelScope.launch {
+            _busy.value = true
+            val ov = cloud.fetchPartnerOverview()
+            _busy.value = false
+            _partnerOverview.value = ov
+        }
+    }
+
+    fun rotatePartnerKeyNow() {
+        viewModelScope.launch {
+            _busy.value = true
+            val (ok, msg) = cloud.rotatePartnerKeyNow()
+            _busy.value = false
+            showToast(msg)
+            if (ok) refreshPartnerOverview()
+        }
+    }
+
+    fun respondToInvite(linkId: String, accept: Boolean) {
+        viewModelScope.launch {
+            _busy.value = true
+            val (ok, msg) = cloud.respondToInvite(linkId, accept)
+            _busy.value = false
+            showToast(msg)
+            if (ok) refreshPartnerOverview()
+        }
+    }
+
+    fun decideIncomingRequest(req: IncomingApprovalRequest, allow: Boolean) {
+        viewModelScope.launch {
+            _busy.value = true
+            val (ok, msg) = cloud.decideRequest(req, allow)
+            _busy.value = false
+            showToast(msg)
+            if (ok) refreshPartnerOverview()
+        }
+    }
+
+    fun loadRecoveryCodeForPartner(linkId: String, onLoaded: (String) -> Unit) {
+        viewModelScope.launch {
+            _busy.value = true
+            val (ok, valOrErr) = cloud.fetchRecoveryCodeForDevice(linkId)
+            _busy.value = false
+            if (ok) onLoaded(valOrErr)
+            else showToast(valOrErr)
+        }
+    }
+
+    fun unlinkDeviceAsPartner(linkId: String) {
+        viewModelScope.launch {
+            _busy.value = true
+            val (ok, msg) = cloud.unlinkDeviceAsPartner(linkId)
+            _busy.value = false
+            showToast(msg)
+            if (ok) refreshPartnerOverview()
+        }
+    }
+
+    fun sendPartnerInviteFromThisPhone(partnerEmail: String, partnerName: String) {
+        if (accountability.isLockArmed()) {
+            showToast("القفل مفعّل بالفعل — اطلب فك الارتباط من شريكك الحالي أولاً.")
+            return
+        }
+        viewModelScope.launch {
+            _busy.value = true
+            val (ok, msg) = cloud.sendInviteFromThisAndroid(partnerEmail, partnerName)
+            _busy.value = false
+            refreshHealth()
+            showToast(msg)
+        }
+    }
+
+    fun cancelPartnerInviteFromThisPhone() {
+        viewModelScope.launch {
+            _busy.value = true
+            val (_, msg) = cloud.cancelPendingInviteFromThisAndroid()
+            _busy.value = false
+            refreshHealth()
+            showToast(msg)
+        }
+    }
+
+    fun regenerateRecoveryCodeToPartner() {
+        viewModelScope.launch {
+            _busy.value = true
+            val acc = store.get().accountability
+            val prevSalt = acc.recoveryCodeSaltHex
+            val prevHash = acc.recoveryCodeHashHex
+            val plain = accountability.generateAndStoreRecoveryCode()
+            val (ok, err) = cloud.uploadRecoveryCode(plain)
+            _busy.value = false
+            if (!ok) {
+                store.updateConfig {
+                    it.copy(accountability = it.accountability.copy(recoveryCodeSaltHex = prevSalt, recoveryCodeHashHex = prevHash))
+                }
+                showToast(err)
+            } else {
+                refreshHealth()
+                showToast("تم تحديث رمز الطوارئ — سيظهر داخل تطبيق شريكك فقط ✓")
+            }
+        }
+    }
+
+    fun requestUnlinkPartner() {
+        if (!accountability.isLockArmed()) {
+            viewModelScope.launch(Dispatchers.IO) { cloud.unlinkProtectedDevice() }
+            store.updateConfig {
+                it.copy(
+                    accountability = it.accountability.copy(
+                        isArmed = false, partnerLinkId = "", partnerLinkStatus = "none",
+                        partnerAccountEmail = "", partnerSignPubKeyHex = "", partnerKeyId = ""
+                    )
+                )
+            }
+            refreshHealth()
+            return
+        }
+        requestPartnerAction("UNLINK_PARTNER", "فك ارتباط شريك الأمان بهذا الهاتف")
+    }
+
+    fun syncProtectedDeviceNow() {
+        val cfg = store.get()
+        if (cfg.accountability.deviceTokenEnc.isBlank()) return
+        viewModelScope.launch {
+            _busy.value = true
+            val resp = cloud.syncProtectedDevice()
+            _busy.value = false
+            if (!resp.ok || !resp.json.optBoolean("ok", false)) return@launch
+
+            val link = resp.json.optJSONObject("link")
+            if (link != null) {
+                val st = link.optString("status", "none")
+                val linkId = link.optString("id")
+                val pEmail = link.optString("partnerEmail")
+                val pName = link.optString("partnerName")
+                val pPub = link.optString("partnerSignPubKeyXYHex")
+                val pKeyId = link.optString("partnerKeyId")
+                val oldStatus = store.get().accountability.partnerLinkStatus
+                if (st == "active") {
+                    store.updateConfig { c ->
+                        c.copy(
+                            accountability = c.accountability.copy(
+                                mode = if (oldStatus != "active") AccountabilityMode.MOBILE_APP else c.accountability.mode,
+                                isArmed = true,
+                                partnerLinkStatus = "active",
+                                partnerLinkId = linkId,
+                                partnerAccountEmail = pEmail,
+                                partnerName = pName.ifBlank { c.accountability.partnerName },
+                                partnerSignPubKeyHex = pPub,
+                                partnerKeyId = pKeyId
+                            )
+                        )
+                    }
+                    if (oldStatus != "active") {
+                        DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
+                        showToast("قبل شريك الأمان طلب الربط — تم تفعيل القفل ✓")
+                        if (!accountability.hasRecoveryCode()) regenerateRecoveryCodeToPartner()
+                    }
+                } else if (st in listOf("revoked", "rejected", "expired") && oldStatus in listOf("active", "pending")) {
+                    store.updateConfig { c ->
+                        c.copy(
+                            accountability = c.accountability.copy(
+                                partnerLinkStatus = st,
+                                isArmed = if (st == "revoked") false else c.accountability.isArmed,
+                                partnerSignPubKeyHex = if (st == "revoked") "" else c.accountability.partnerSignPubKeyHex,
+                                partnerKeyId = if (st == "revoked") "" else c.accountability.partnerKeyId
+                            )
+                        )
+                    }
+                }
+            }
+
+            val decisions = resp.json.optJSONArray("decisions")
+            if (decisions != null) {
+                for (i in 0 until decisions.length()) {
+                    val d = decisions.optJSONObject(i) ?: continue
+                    val reqCode = d.optString("requestCode")
+                    val status = d.optString("status")
+                    val res = accountability.consumeRemoteDecision(
+                        requestCode = reqCode,
+                        actionType = d.optString("actionType"),
+                        targetSha256 = d.optString("targetSha256"),
+                        status = status,
+                        signatureP1363B64 = d.optString("signatureP1363B64"),
+                        decidedAtEpochSec = d.optLong("decidedAt")
+                    )
+                    if (!res.ok || res.challenge == null) {
+                        if (status == "expired") cloud.markDecisionConsumed(reqCode)
+                        continue
+                    }
+                    when (status) {
+                        "approved" -> {
+                            executeApprovedChallenge(res.challenge)
+                            cloud.markDecisionConsumed(reqCode)
+                        }
+                        "denied" -> {
+                            cloud.markDecisionConsumed(reqCode)
+                            showToast("رفض شريك الأمان الطلب: ${res.challenge.detail}")
+                        }
+                        "expired" -> {
+                            cloud.markDecisionConsumed(reqCode)
+                            showToast("انتهت مهلة انتظار الطلب: ${res.challenge.detail}")
+                        }
+                    }
+                }
+            }
+            refreshHealth()
+        }
+    }
+
+    fun savePartnerPinAndArm(name: String, pin: String) {
+        if (accountability.isLockArmed()) {
+            showToast("القفل مفعّل بالفعل — اطلب موافقة الشريك للتعديل.")
+            return
+        }
+        if (pin.length < 6) {
+            showToast("يجب أن يتكون رمز الشريك من 6 خانات على الأقل.")
+            return
+        }
+        val saltHex = CryptoPrimitives.toHex(CryptoPrimitives.randomBytes(16))
+        val hashHex = CryptoPrimitives.hashPinPbkdf2(saltHex, pin)
+        store.updateConfig {
+            it.copy(
+                accountability = it.accountability.copy(
+                    mode = AccountabilityMode.PARTNER_PIN,
+                    isArmed = true,
+                    partnerName = name.trim(),
+                    partnerPinSaltHex = saltHex,
+                    partnerPinHashHex = hashHex
+                )
+            )
+        }
+        DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
+        refreshHealth()
+        showToast("تم حفظ رمز شريك الأمان وتفعيل القفل بنجاح.")
+    }
+
+    fun activateTimeDelayAndArm(minutes: Int) {
+        if (accountability.isLockArmed() && store.get().accountability.mode == AccountabilityMode.TIME_DELAY && minutes < store.get().accountability.timeDelayMinutes) {
+            showToast("لا يمكن تقليل مدة التهدئة أثناء قفل الحماية.")
+            return
+        }
+        if (accountability.isLockArmed() && store.get().accountability.mode != AccountabilityMode.TIME_DELAY) {
+            showToast("القفل مفعّل بطريقة أخرى بالفعل.")
+            return
+        }
+        store.updateConfig {
+            it.copy(
+                accountability = it.accountability.copy(
+                    mode = AccountabilityMode.TIME_DELAY,
+                    isArmed = true,
+                    timeDelayMinutes = minutes.coerceIn(60, 10_080)
+                )
+            )
+        }
+        DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
+        refreshHealth()
+        showToast("تم تفعيل قفل مؤقت التهدئة المحمي ضد تغيير الساعة.")
+    }
+
+    private fun ruleToJson(r: KeywordRule): JSONObject = JSONObject().apply {
+        put("id", r.id)
+        put("keyword", r.keyword)
+        put("matchMode", r.matchMode.name)
+        put("scopeMode", r.scopeMode.name)
+        put("targetApps", JSONArray(r.targetApps))
+        put("targetDomains", JSONArray(r.targetDomains))
+        put("exemptApps", JSONArray(r.exemptApps))
+        put("exemptDomains", JSONArray(r.exemptDomains))
+        put("enabled", r.enabled)
+    }
+
+    private fun ruleFromJson(o: JSONObject): KeywordRule? {
+        val kw = o.optString("keyword").trim()
+        if (kw.isEmpty()) return null
+        fun arr(k: String): List<String> {
+            val a = o.optJSONArray(k) ?: return emptyList()
+            return List(a.length()) { a.optString(it) }.filter { it.isNotBlank() }
+        }
+        return KeywordRule(
+            id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+            keyword = kw,
+            matchMode = runCatching { KeywordMatchMode.valueOf(o.optString("matchMode")) }.getOrDefault(KeywordMatchMode.CONTAINS),
+            scopeMode = runCatching { KeywordScopeMode.valueOf(o.optString("scopeMode")) }.getOrDefault(KeywordScopeMode.EVERYWHERE),
+            targetApps = arr("targetApps"),
+            targetDomains = arr("targetDomains"),
+            exemptApps = arr("exemptApps"),
+            exemptDomains = arr("exemptDomains"),
+            enabled = o.optBoolean("enabled", true)
+        )
+    }
+
+    fun newScheduleId(): String = UUID.randomUUID().toString()
+}

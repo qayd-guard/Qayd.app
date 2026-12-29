@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">قَيد</string>
+    <string name="accessibility_service_label">حارس قَيد للحماية والتركيز</string>
+    <string name="accessibility_service_description">يُستخدم لمراقبة الروابط والكلمات المحظورة داخل المتصفحات والإعدادات والتطبيقات، وفرض البحث الآمن، وحظر المقاطع المشتّتة، ومنع تعطيل الحماية دون إذن شريك الأمان. تبقى جميع البيانات محلياً على جهازك فقط.</string>
+    <string name="device_admin_label">حماية قَيد ضد الحذف</string>
+    <string name="device_admin_description">يمنع إلغاء تثبيت تطبيق قَيد أو تعطيل الحماية في لحظات الاندفاع. لا يمنح التطبيق أي صلاحية لمسح البيانات أو قفل الشاشة.</string>
+    <string name="device_admin_disable_warning">تحذير: تعطيل حماية قَيد يسمح بإزالة التطبيق وإيقاف التصفية بالكامل. إذا كنت تستخدم شريك الأمان، اطلب الإذن من داخل تطبيق قَيد أولاً.</string>
+    <string name="alert_notif_channel">تنبيهات قَيد</string>
+</resources>
