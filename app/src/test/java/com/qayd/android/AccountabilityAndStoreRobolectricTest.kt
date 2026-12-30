@@ -2,6 +2,7 @@ package com.qayd.android
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.qayd.android.core.cloud.PartnerCloudManager
 import com.qayd.android.core.model.AccountabilityConfig
 import com.qayd.android.core.model.AccountabilityMode
 import com.qayd.android.core.model.AppRole
@@ -188,5 +189,95 @@ class AccountabilityAndStoreRobolectricTest {
         // First 3 MUST be Arabic, last 3 MUST be English (alphabetical)
         assertTrue(sorted.take(3).all { it.first() in '\u0600'..'\u06FF' })
         assertEquals(listOf("Alpha", "Chrome", "TikTok"), sorted.drop(3))
+    }
+
+    @Test
+    fun accountabilityLockRemainsArmedEvenWhenStrictTamperLockIsFalse() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val store = SecureConfigStore(ctx, secretEncryptor = { "test_enc_$it" })
+        val mgr = AccountabilityManager(ctx, store)
+
+        // MOBILE_APP active link must still lock options even if strictTamperLock was false
+        store.updateConfig {
+            it.copy(
+                protectionEnabled = false,
+                strictTamperLock = false,
+                accountability = AccountabilityConfig(
+                    mode = AccountabilityMode.MOBILE_APP,
+                    isArmed = false,
+                    partnerLinkStatus = "active",
+                    partnerLinkId = "link-1",
+                    partnerSignPubKeyHex = "b".repeat(128)
+                )
+            )
+        }
+        assertTrue(mgr.isLockArmed())
+
+        // PARTNER_PIN armed must still lock options even if strictTamperLock was false
+        val salt = CryptoPrimitives.toHex(CryptoPrimitives.randomBytes(16))
+        val hash = CryptoPrimitives.hashPinPbkdf2(salt, "123456")
+        store.updateConfig {
+            it.copy(
+                strictTamperLock = false,
+                accountability = AccountabilityConfig(
+                    mode = AccountabilityMode.PARTNER_PIN,
+                    isArmed = true,
+                    partnerPinSaltHex = salt,
+                    partnerPinHashHex = hash
+                )
+            )
+        }
+        assertTrue(mgr.isLockArmed())
+
+        // TIME_DELAY armed must still lock options even if strictTamperLock was false
+        store.updateConfig {
+            it.copy(
+                strictTamperLock = false,
+                accountability = AccountabilityConfig(
+                    mode = AccountabilityMode.TIME_DELAY,
+                    isArmed = true,
+                    timeDelayMinutes = 60
+                )
+            )
+        }
+        assertTrue(mgr.isLockArmed())
+    }
+
+    @Test
+    fun applyLinkUpdateFromSyncRestoresProtectionAndArmsMobileAppMode() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val store = SecureConfigStore(ctx, secretEncryptor = { "test_enc_$it" })
+        val cloud = PartnerCloudManager(store)
+
+        // Simulate device previously unlocked via requestUninstall() and drifted to TIME_DELAY
+        store.updateConfig {
+            it.copy(
+                protectionEnabled = false,
+                strictTamperLock = false,
+                accountability = AccountabilityConfig(
+                    mode = AccountabilityMode.TIME_DELAY,
+                    isArmed = false,
+                    partnerLinkStatus = "active"
+                )
+            )
+        }
+
+        val serverLink = JSONObject()
+            .put("id", "link-active-1")
+            .put("status", "active")
+            .put("partnerEmail", "partner@example.com")
+            .put("partnerName", "شريك")
+            .put("partnerSignPubKeyXYHex", "c".repeat(128))
+            .put("partnerKeyId", "key-1")
+
+        val transition = cloud.applyLinkUpdateFromSync(serverLink)
+        val after = store.get()
+        assertEquals("activated", transition)
+        assertTrue(after.protectionEnabled)
+        assertTrue(after.strictTamperLock)
+        assertTrue(after.accountability.isArmed)
+        assertEquals(AccountabilityMode.MOBILE_APP, after.accountability.mode)
+        assertEquals("active", after.accountability.partnerLinkStatus)
+        assertEquals("partner@example.com", after.accountability.partnerAccountEmail)
     }
 }

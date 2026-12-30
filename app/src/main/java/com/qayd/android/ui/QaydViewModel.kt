@@ -8,6 +8,7 @@ import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.qayd.android.QaydApplication
+import com.qayd.android.core.cloud.AuthDeepLinkParser
 import com.qayd.android.core.cloud.IncomingApprovalRequest
 import com.qayd.android.core.cloud.PartnerOverview
 import com.qayd.android.core.cloud.SupabaseClient
@@ -153,6 +154,7 @@ object ArabicFirstAppSorter {
 }
 
 data class HealthState(
+    val protectionEnabled: Boolean = true,
     val accessibilityEnabled: Boolean = false,
     val deviceAdminActive: Boolean = false,
     val deviceOwnerActive: Boolean = false,
@@ -197,6 +199,9 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _authUiState = MutableStateFlow<PartnerAuthUiState>(PartnerAuthUiState.Idle)
     val authUiState: StateFlow<PartnerAuthUiState> = _authUiState.asStateFlow()
+
+    private val _openAuthScreenTrigger = MutableStateFlow(0)
+    val openAuthScreenTrigger: StateFlow<Int> = _openAuthScreenTrigger.asStateFlow()
 
     private val inFlightChallengeKeys = HashSet<String>()
 
@@ -314,6 +319,7 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
             DomainRules.isAccessibilityEnabledAccurate(ctx, "QaydAccessibilityService")
 
         _health.value = HealthState(
+            protectionEnabled = cfg.protectionEnabled,
             accessibilityEnabled = accEnabled,
             deviceAdminActive = DeviceAdminPolicyHelper.isDeviceAdminActive(ctx),
             deviceOwnerActive = DeviceAdminPolicyHelper.isDeviceOwner(ctx),
@@ -387,6 +393,21 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
         showToast("تم تفعيل التركيز العميق لمدة ${cfg.focusDefaultMinutes} دقيقة.")
     }
 
+    fun restoreProtectionNow() {
+        store.updateConfig { it.copy(protectionEnabled = true, strictTamperLock = true) }
+        DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
+        refreshHealth()
+        showToast("تمت إعادة تفعيل الحماية بنجاح ✓")
+    }
+
+    private fun ensureProtectionEnabledIfPaused() {
+        if (!store.get().protectionEnabled) {
+            store.updateConfig { it.copy(protectionEnabled = true, strictTamperLock = true) }
+            DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
+            refreshHealth()
+        }
+    }
+
     // ---------- Unified KeywordRule CRUD (tightening = FREE; loosening = Partner approval!) ----------
 
     fun addOrUpdateKeywordRule(rule: KeywordRule) {
@@ -399,6 +420,7 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
         val existing = store.get().keywordRules.firstOrNull { it.id == normalizedRule.id }
 
         if (existing == null || !accountability.isLockArmed() || !isRuleLoosening(existing, normalizedRule)) {
+            ensureProtectionEnabledIfPaused()
             store.updateConfig { c ->
                 val others = c.keywordRules.filterNot { it.id == normalizedRule.id }
                 c.copy(keywordRules = listOf(normalizedRule) + others)
@@ -474,12 +496,14 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
             showToast("لا يمكن حظر نطاق خدمة موافقات قَيد.")
             return
         }
+        ensureProtectionEnabledIfPaused()
         store.updateConfig { it.copy(blockedDomains = (it.blockedDomains + norm).distinct()) }
         showToast("تم حظر الموقع فوراً: $norm")
     }
 
     fun addBlockedAppImmediate(pkg: String) {
         if (pkg.isBlank() || pkg in DomainRules.PROTECTED_SYSTEM_PACKAGES) return
+        ensureProtectionEnabledIfPaused()
         store.updateConfig { it.copy(blockedApps = (it.blockedApps + pkg).distinct()) }
         showToast("تم حظر التطبيق فوراً.")
     }
@@ -491,6 +515,7 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addFocusScheduleImmediate(schedule: FocusSchedule) {
+        ensureProtectionEnabledIfPaused()
         store.updateConfig { it.copy(focusSchedules = it.focusSchedules + schedule) }
         showToast("تم إضافة جدول التركيز: ${schedule.name}")
     }
@@ -542,6 +567,7 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (newValue || !accountability.isLockArmed()) {
+            if (newValue) ensureProtectionEnabledIfPaused()
             applyBoolToggle(field, newValue)
             DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
             refreshHealth()
@@ -981,6 +1007,69 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
         _authUiState.value = PartnerAuthUiState.Idle
     }
 
+    fun handleAuthDeepLink(rawUri: String) {
+        val parsed = AuthDeepLinkParser.parse(rawUri)
+        if (!parsed.isAuthLink) return
+
+        val openAuthIfProtected = {
+            if (store.get().appRole != AppRole.PARTNER_ONLY) {
+                _openAuthScreenTrigger.value += 1
+            }
+        }
+
+        if (parsed.error.isNotBlank() || parsed.errorCode.isNotBlank() || parsed.errorDescription.isNotBlank()) {
+            val rawErr = "${parsed.errorCode} ${parsed.errorDescription}".lowercase(Locale.ROOT)
+            val msg = if ("expired" in rawErr || "invalid" in rawErr || "already" in rawErr || "otp" in rawErr) {
+                "تم استخدام رابط التأكيد مسبقاً أو انتهت صلاحيته. إذا كنت قد أكّدت بريدك بالفعل، سجّل الدخول مباشرة الآن."
+            } else {
+                parsed.errorDescription.ifBlank { "تعذّر إتمام التحقق عبر الرابط — سجّل الدخول من هنا." }
+            }
+            _authUiState.value = PartnerAuthUiState.Error(msg)
+            openAuthIfProtected()
+            showToast(msg)
+            return
+        }
+
+        if (parsed.accessToken.isBlank()) {
+            showToast("تم فتح قَيد — إذا أكّدت بريدك الإلكتروني، يمكنك الآن تسجيل الدخول.")
+            openAuthIfProtected()
+            return
+        }
+
+        viewModelScope.launch {
+            _busy.value = true
+            _authUiState.value = PartnerAuthUiState.Working
+            openAuthIfProtected()
+
+            val userRes = SupabaseClient.getUser(parsed.accessToken, parsed.refreshToken)
+            if (!userRes.ok) {
+                _busy.value = false
+                val errMsg = "تم فتح الرابط ولكن تعذّر التحقق من الجلسة — سجّل الدخول ببريدك وكلمة المرور."
+                _authUiState.value = PartnerAuthUiState.Error(errMsg)
+                showToast(errMsg)
+                return@launch
+            }
+
+            cloud.saveSessionAndSyncPartnerKey(userRes)
+            var devRegistered = true
+            if (store.get().appRole != AppRole.PARTNER_ONLY) {
+                val (okDev, errDev) = cloud.registerThisAndroidAsProtectedDevice(com.qayd.android.BuildConfig.VERSION_NAME)
+                devRegistered = okDev
+                if (!okDev && errDev.isNotBlank()) {
+                    _busy.value = false
+                    _authUiState.value = PartnerAuthUiState.Error("تم تأكيد البريد ولكن تعذّر تسجيل الجهاز: $errDev")
+                    showToast(errDev)
+                    return@launch
+                }
+            }
+            _busy.value = false
+            _authUiState.value = PartnerAuthUiState.Verified(userRes.email, devRegistered)
+            refreshHealth()
+            refreshPartnerOverview()
+            showToast("تم تأكيد بريدك الإلكتروني وتفعيل الحساب بنجاح ✓")
+        }
+    }
+
     fun loginAccount(email: String, password: String) {
         val cleanEmail = email.trim().lowercase()
         if (!cleanEmail.contains('@') || password.length < 6) {
@@ -1247,44 +1336,11 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
 
             val link = resp.json.optJSONObject("link")
             if (link != null) {
-                val st = link.optString("status", "none")
-                val linkId = link.optString("id")
-                val pEmail = link.optString("partnerEmail")
-                val pName = link.optString("partnerName")
-                val pPub = link.optString("partnerSignPubKeyXYHex")
-                val pKeyId = link.optString("partnerKeyId")
-                val oldStatus = store.get().accountability.partnerLinkStatus
-                if (st == "active") {
-                    store.updateConfig { c ->
-                        c.copy(
-                            accountability = c.accountability.copy(
-                                mode = if (oldStatus != "active") AccountabilityMode.MOBILE_APP else c.accountability.mode,
-                                isArmed = true,
-                                partnerLinkStatus = "active",
-                                partnerLinkId = linkId,
-                                partnerAccountEmail = pEmail,
-                                partnerName = pName.ifBlank { c.accountability.partnerName },
-                                partnerSignPubKeyHex = pPub,
-                                partnerKeyId = pKeyId
-                            )
-                        )
-                    }
-                    if (oldStatus != "active") {
-                        DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
-                        showToast("قبل شريك الأمان طلب الربط — تم تفعيل القفل ✓")
-                        if (!accountability.hasRecoveryCode()) regenerateRecoveryCodeToPartner()
-                    }
-                } else if (st in listOf("revoked", "rejected", "expired") && oldStatus in listOf("active", "pending")) {
-                    store.updateConfig { c ->
-                        c.copy(
-                            accountability = c.accountability.copy(
-                                partnerLinkStatus = st,
-                                isArmed = if (st == "revoked") false else c.accountability.isArmed,
-                                partnerSignPubKeyHex = if (st == "revoked") "" else c.accountability.partnerSignPubKeyHex,
-                                partnerKeyId = if (st == "revoked") "" else c.accountability.partnerKeyId
-                            )
-                        )
-                    }
+                val transition = cloud.applyLinkUpdateFromSync(link)
+                if (transition == "activated") {
+                    DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
+                    showToast("شريك الأمان مرتبط الآن — تم تفعيل القفل والحماية ✓")
+                    if (!accountability.hasRecoveryCode()) regenerateRecoveryCodeToPartner()
                 }
             }
 
@@ -1343,6 +1399,8 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
         val hashHex = CryptoPrimitives.hashPinPbkdf2(saltHex, pin)
         store.updateConfig {
             it.copy(
+                protectionEnabled = true,
+                strictTamperLock = true,
                 accountability = it.accountability.copy(
                     mode = AccountabilityMode.PARTNER_PIN,
                     isArmed = true,
@@ -1368,6 +1426,8 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
         }
         store.updateConfig {
             it.copy(
+                protectionEnabled = true,
+                strictTamperLock = true,
                 accountability = it.accountability.copy(
                     mode = AccountabilityMode.TIME_DELAY,
                     isArmed = true,

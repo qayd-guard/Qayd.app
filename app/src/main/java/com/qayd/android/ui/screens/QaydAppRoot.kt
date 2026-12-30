@@ -97,6 +97,7 @@ fun QaydAppRoot(
     val busy by vm.busy.collectAsState()
     val overview by vm.partnerOverview.collectAsState()
     val authUiState by vm.authUiState.collectAsState()
+    val openAuthTrigger by vm.openAuthScreenTrigger.collectAsState()
     val updateStatus by vm.updateStatus.collectAsState()
     val showUpdateDialog by vm.showUpdateDialog.collectAsState()
 
@@ -127,6 +128,14 @@ fun QaydAppRoot(
             previousTab = selectedTab
             selectedTab = "partner_hub"
             vm.refreshPartnerOverview()
+        }
+    }
+
+    LaunchedEffect(openAuthTrigger) {
+        if (openAuthTrigger > 0 && !isPartnerOnly) {
+            previousTab = selectedTab
+            selectedTab = "partner"
+            showPartnerAuthScreen = true
         }
     }
 
@@ -273,12 +282,14 @@ fun QaydAppRoot(
                             fontWeight = FontWeight.ExtraBold
                         )
                         val activeText = when {
+                            !health.protectionEnabled -> "الحماية متوقفة مؤقتاً"
                             health.deviceOwnerActive && health.accessibilityEnabled -> "قفل أقصى + حارس نشط"
                             health.accessibilityEnabled && health.deviceAdminActive -> "الحماية نشطة ومحصّنة"
                             health.accessibilityEnabled -> "الحارس نشط"
                             else -> "يتطلب تفعيل الأذونات"
                         }
                         val dotColor = when {
+                            !health.protectionEnabled -> p.danger
                             health.accessibilityEnabled -> p.accentEmerald
                             else -> p.danger
                         }
@@ -360,7 +371,8 @@ fun QaydAppRoot(
                             onRequestAccessibility = onRequestAccessibility,
                             onRequestDeviceAdmin = onRequestDeviceAdmin,
                             onRequestBatteryIgnore = onRequestBatteryIgnore,
-                            onRequestOverlay = onRequestOverlay
+                            onRequestOverlay = onRequestOverlay,
+                            onRestoreProtection = vm::restoreProtectionNow
                         )
                         "blocks" -> BlocksScreen(
                             cfg = cfg,

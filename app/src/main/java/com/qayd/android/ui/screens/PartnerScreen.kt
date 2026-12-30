@@ -77,12 +77,15 @@ import kotlinx.coroutines.delay
 
 /**
  * Protected Device Accountability Screen — 3 modes:
- *   1. MOBILE_APP (opens a dedicated full-screen Account Auth & Confirmation page!)
+ *   1. MOBILE_APP (dedicated full-screen account sign-in/sign-up/confirmation!)
  *   2. PARTNER_PIN (offline PBKDF2 PIN)
  *   3. TIME_DELAY (offline monotonic cooldown timer)
  *
- * Users can switch from ANY armed method to ANY other method via the CURRENT armed method.
- * (Removed "وضع القفل الأقصى المطلق" and "السجل المحلي" cards per user request.)
+ * Clean, uncluttered UX:
+ * - While UNARMED: shows all 3 mode cards to choose and explicitly confirm one.
+ * - Once ARMED: hides the other 2 unselected methods completely and displays ONLY the active
+ *   method's calm status card + a single "تغيير طريقة الأمان" button that opens a dialog
+ *   to request switching via the CURRENT armed method!
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -121,6 +124,8 @@ fun PartnerScreen(
     var confirmPinDialog by remember { mutableStateOf(false) }
     var confirmUninstallDialog by remember { mutableStateOf(false) }
     var showRecoveryDialog by remember { mutableStateOf(false) }
+    var showSwitchMethodDialog by remember { mutableStateOf(false) }
+    var showExtendDelayRow by remember { mutableStateOf(false) }
     var recoveryInput by remember { mutableStateOf("") }
     var tick by remember { mutableIntStateOf(0) }
 
@@ -131,14 +136,39 @@ fun PartnerScreen(
         }
     }
 
+    // Auto-poll Supabase while waiting for partner invite acceptance or pending decisions
+    val shouldAutoSync = acc.deviceTokenEnc.isNotBlank() && (
+        acc.partnerLinkStatus == "pending" ||
+            (acc.mode == AccountabilityMode.MOBILE_APP && pending.isNotEmpty())
+        )
+    LaunchedEffect(shouldAutoSync) {
+        while (shouldAutoSync) {
+            delay(8_000)
+            onSyncNow()
+        }
+    }
+
     fun modeTitle(m: AccountabilityMode): String = when (m) {
         AccountabilityMode.MOBILE_APP -> "تطبيق قَيد"
         AccountabilityMode.PARTNER_PIN -> "رمز شريك الأمان"
         AccountabilityMode.TIME_DELAY -> "مؤقت التهدئة"
     }
 
+    fun modeIcon(m: AccountabilityMode): ImageVector = when (m) {
+        AccountabilityMode.MOBILE_APP -> Icons.Rounded.PhoneAndroid
+        AccountabilityMode.PARTNER_PIN -> Icons.Rounded.Key
+        AccountabilityMode.TIME_DELAY -> Icons.Rounded.Timer
+    }
+
+    fun modeSubtitle(m: AccountabilityMode): String = when (m) {
+        AccountabilityMode.MOBILE_APP -> "طلبات فورية بـ سماح / رفض من جوال شريكك"
+        AccountabilityMode.PARTNER_PIN -> "رمز سري محفوظ لدى الشريك (يعمل بدون إنترنت)"
+        AccountabilityMode.TIME_DELAY -> "مهلة تهدئة محمية ضد تغيير الساعة"
+    }
+
     val unlinkPending = PendingMatcher.findForAction(pending, "UNLINK_PARTNER")
     val uninstallPending = PendingMatcher.findForAction(pending, "UNINSTALL")
+    val switchPending = PendingMatcher.findForAction(pending, "SWITCH_ACCOUNTABILITY_MODE")
     val tamperAlertPending = PendingMatcher.findForFlag(pending, "notifyPartnerOnTamper")
 
     LazyColumn(
@@ -148,150 +178,237 @@ fun PartnerScreen(
     ) {
         item(key = "partner_header") {
             Text("شريك الأمان وفك القفل", color = p.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
-            Text("يمكنك تصفح الخيارات الثلاثة بحرية أو تغيير الطريقة الحالية عبر موافقة طريقة الأمان النشطة.", color = p.textMuted, fontSize = 12.sp)
+            Text(
+                if (health.lockArmed) "تم قفل طريقة الأمان النشطة وإخفاء الطرق الأخرى للحفاظ على البساطة والأمان."
+                else "اختر طريقة أمان واحدة وفعّلها صراحةً لحماية إعداداتك.",
+                color = p.textMuted,
+                fontSize = 12.sp
+            )
         }
 
-        // Quick switch to Partner Hub (so a protected user can ALSO act as partner for others!)
-        item(key = "partner_hub_link") {
-            LiquidGlassCard(strong = false) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        LiquidIconBadge(Icons.Rounded.Groups, p.accentViolet, size = 36.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Column {
-                            Text("هل أنت شريك أمان لغيرك؟", color = p.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
-                            Text("افتح لوحة الأجهزة المرتبطة بك للرد بـ سماح / رفض", color = p.textMuted, fontSize = 11.sp)
-                        }
-                    }
-                    PillButton("لوحة الشريك", onClick = onOpenPartnerHub, tone = PillTone.SOFT, compact = true)
+        if (health.lockArmed) {
+            // ==================== ARMED: ONLY the active method card! ====================
+            item(key = "partner_armed_only") {
+                val activeSubtitle = when (acc.mode) {
+                    AccountabilityMode.MOBILE_APP -> acc.partnerAccountEmail.ifBlank { "شريك مرتبط" }
+                    AccountabilityMode.PARTNER_PIN -> acc.partnerName.ifBlank { "رمز سري محفوظ لدى شريك الأمان" }
+                    AccountabilityMode.TIME_DELAY -> "المهلة الحالية: ${AccountabilityManager.formatDuration(acc.timeDelayMinutes * 60L)}"
                 }
-            }
-        }
-
-        // Status Banner
-        item(key = "partner_status") {
-            val activeLabel = when (acc.mode) {
-                AccountabilityMode.MOBILE_APP -> "تطبيق قَيد (${acc.partnerAccountEmail})"
-                AccountabilityMode.PARTNER_PIN -> "رمز شريك الأمان"
-                AccountabilityMode.TIME_DELAY -> "مؤقت التهدئة (${AccountabilityManager.formatDuration(acc.timeDelayMinutes * 60L)})"
-            }
-            val color = if (health.lockArmed) p.accentEmerald else p.amber
-            LiquidGlassCard(strong = true) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    LiquidIconBadge(
-                        icon = if (health.lockArmed) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-                        tint = color
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = if (health.lockArmed) "القفل مفعّل ومحصّن الآن" else "غير مفعّل بعد — وضع الاختيار الحر",
-                            color = p.textPrimary,
-                            fontSize = 14.5.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = if (health.lockArmed) "الطريقة النشطة: $activeLabel"
-                            else "اختر الطريقة المناسبة بالأسفل ثم فعّلها صراحةً.",
-                            color = p.textSecondary,
-                            fontSize = 11.5.sp
-                        )
-                    }
-                }
-            }
-        }
-
-        // 3 Mode Cards (always selectable to preview or request switching!)
-        item(key = "partner_modes") {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ModeCard(
-                    title = "تطبيق قَيد",
-                    sub = if (health.lockArmed && acc.mode == AccountabilityMode.MOBILE_APP) "نشط الآن" else "الافتراضي",
-                    icon = Icons.Rounded.PhoneAndroid,
-                    selected = draftMode == AccountabilityMode.MOBILE_APP,
-                    isActiveArmed = health.lockArmed && acc.mode == AccountabilityMode.MOBILE_APP,
-                    modifier = Modifier.weight(1f),
-                    onClick = { draftMode = AccountabilityMode.MOBILE_APP }
-                )
-                ModeCard(
-                    title = "رمز الشريك",
-                    sub = if (health.lockArmed && acc.mode == AccountabilityMode.PARTNER_PIN) "نشط الآن" else "بدون إنترنت",
-                    icon = Icons.Rounded.Key,
-                    selected = draftMode == AccountabilityMode.PARTNER_PIN,
-                    isActiveArmed = health.lockArmed && acc.mode == AccountabilityMode.PARTNER_PIN,
-                    modifier = Modifier.weight(1f),
-                    onClick = { draftMode = AccountabilityMode.PARTNER_PIN }
-                )
-                ModeCard(
-                    title = "مؤقت تهدئة",
-                    sub = if (health.lockArmed && acc.mode == AccountabilityMode.TIME_DELAY) "نشط الآن" else "مؤقت محمي",
-                    icon = Icons.Rounded.Timer,
-                    selected = draftMode == AccountabilityMode.TIME_DELAY,
-                    isActiveArmed = health.lockArmed && acc.mode == AccountabilityMode.TIME_DELAY,
-                    modifier = Modifier.weight(1f),
-                    onClick = { draftMode = AccountabilityMode.TIME_DELAY }
-                )
-            }
-        }
-
-        // Mode-Specific Config Panel OR Switch-Via-Current-Method Panel
-        item(key = "partner_mode_panel") {
-            LiquidGlassCard {
-                AnimatedContent(
-                    targetState = draftMode to (health.lockArmed && draftMode != acc.mode),
-                    transitionSpec = {
-                        fadeIn(QaydSprings.SmoothFloat) togetherWith fadeOut(QaydSprings.SmoothFloat)
-                    },
-                    label = "partner_mode_content"
-                ) { (targetMode, needsSwitchApproval) ->
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        if (needsSwitchApproval) {
-                            val switchPending = PendingMatcher.findForModeSwitch(pending, targetMode)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                LiquidIconBadge(Icons.Rounded.SwapHoriz, p.accentSky, size = 38.dp)
-                                Spacer(Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "التحويل إلى ${modeTitle(targetMode)}",
-                                        color = p.textPrimary,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = "الطريقة الحالية النشطة: ${modeTitle(acc.mode)}",
-                                        color = p.accentEmerald,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
+                LiquidGlassCard(strong = true) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LiquidIconBadge(modeIcon(acc.mode), p.accentEmerald, size = 44.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = modeTitle(acc.mode),
+                                    color = p.textPrimary,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(p.accentEmerald.copy(alpha = 0.16f))
+                                        .border(1.dp, p.accentEmerald.copy(alpha = 0.4f), CircleShape)
+                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Rounded.Lock, null, tint = p.accentEmerald, modifier = Modifier.size(11.dp))
+                                        Spacer(Modifier.width(3.dp))
+                                        Text("مفعّلة ومقفلة", color = p.accentEmerald, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                    }
                                 }
                             }
-                            Spacer(Modifier.height(10.dp))
+                            Spacer(Modifier.height(2.dp))
+                            Text(activeSubtitle, color = p.textSecondary, fontSize = 12.5.sp)
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    when (acc.mode) {
+                        AccountabilityMode.MOBILE_APP -> {
                             Text(
-                                text = "يمكنك تحويل طريقة شريك الأمان إلى «${modeTitle(targetMode)}» عبر التحقق بطريقة الأمان الحالية (${modeTitle(acc.mode)}). بعد الموافقة سيُفك القفل مؤقتاً لتتمكن من ضبط الطريقة الجديدة وتفعيلها بنفسك.",
-                                color = p.textSecondary,
-                                fontSize = 12.5.sp,
-                                lineHeight = 19.sp
+                                "أي تعطيل أو حذف أو تعديل مخفّف يرسل طلباً فورياً إلى شريك الأمان للموافقة أو الرفض.",
+                                color = p.textMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp
                             )
                             Spacer(Modifier.height(12.dp))
-                            if (switchPending != null) {
-                                PendingCancelBadge(
-                                    label = PendingMatcher.badgeLabel(switchPending),
-                                    onCancel = { onCancelChallenge(switchPending.requestId) }
-                                )
-                            } else {
-                                PillButton(
-                                    text = "طلب التحويل عبر ${modeTitle(acc.mode)}",
-                                    icon = Icons.Rounded.SwapHoriz,
-                                    onClick = { onRequestSwitchMode(targetMode) },
-                                    enabled = !busy,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                PillButton("مزامنة الآن", onClick = onSyncNow, tone = PillTone.SOFT, compact = true, enabled = !busy)
+                                PillButton("تجديد رمز الطوارئ", onClick = onRegenerateRecoveryCode, tone = PillTone.SOFT, compact = true, enabled = !busy)
+                                PillButton("طلب فك الارتباط", onClick = onRequestUnlinkPartner, tone = PillTone.DANGER, compact = true, enabled = !busy)
                             }
-                        } else {
+                            AnimatedVisibility(
+                                visible = unlinkPending != null,
+                                enter = expandVertically() + fadeIn(),
+                                exit = shrinkVertically() + fadeOut()
+                            ) {
+                                unlinkPending?.let { ch ->
+                                    Box(modifier = Modifier.padding(top = 8.dp)) {
+                                        PendingCancelBadge(
+                                            label = PendingMatcher.badgeLabel(ch),
+                                            onCancel = { onCancelChallenge(ch.requestId) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        AccountabilityMode.PARTNER_PIN -> {
+                            Text(
+                                "يُطلب رمز شريك الأمان السري عند أي تعطيل أو حذف أو تحويل لطريقة أخرى. تم إخفاء الطرق الأخرى للحفاظ على ترتيب الواجهة.",
+                                color = p.textMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp
+                            )
+                        }
+
+                        AccountabilityMode.TIME_DELAY -> {
+                            Text(
+                                "أي تعطيل أو حذف أو تحويل لطريقة أخرى يتطلب انتظار انتهاء المهلة المحمية ضد تغيير الساعة.",
+                                color = p.textMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            PillButton(
+                                text = if (showExtendDelayRow) "إخفاء خيارات زيادة المهلة" else "زيادة مدة المهلة (أطول فقط)",
+                                onClick = { showExtendDelayRow = !showExtendDelayRow },
+                                tone = PillTone.SOFT,
+                                compact = true
+                            )
+                            AnimatedVisibility(
+                                visible = showExtendDelayRow,
+                                enter = expandVertically() + fadeIn(),
+                                exit = shrinkVertically() + fadeOut()
+                            ) {
+                                Column(modifier = Modifier.padding(top = 10.dp)) {
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        listOf(60 to "ساعة", 360 to "6 ساعات", 1440 to "24 ساعة", 4320 to "3 أيام")
+                                            .filter { it.first > acc.timeDelayMinutes }
+                                            .forEach { (m, lbl) ->
+                                                val active = selectedDelay == m
+                                                val bg by animateColorAsState(if (active) p.accentSky else p.chipBg, label = "td_ext_bg")
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(CircleShape)
+                                                        .background(bg)
+                                                        .border(1.dp, if (active) Color.Transparent else p.glassBorder, CircleShape)
+                                                        .liquidClickable(pressedScale = 0.92f) { selectedDelay = m }
+                                                        .padding(horizontal = 14.dp, vertical = 7.dp)
+                                                ) {
+                                                    Text(lbl, color = if (active) Color.White else p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                                }
+                                            }
+                                    }
+                                    if (selectedDelay > acc.timeDelayMinutes) {
+                                        Spacer(Modifier.height(10.dp))
+                                        PillButton(
+                                            text = "تأكيد رفع المهلة إلى ${AccountabilityManager.formatDuration(selectedDelay * 60L)}",
+                                            onClick = { confirmDelayDialog = true },
+                                            compact = true
+                                        )
+                                    } else {
+                                        Text(
+                                            "أنت بالفعل على أعلى مدة متاحة.",
+                                            color = p.textMuted,
+                                            fontSize = 11.5.sp,
+                                            modifier = Modifier.padding(top = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    DividerSoft()
+                    Spacer(Modifier.height(12.dp))
+
+                    // Single clean action to switch method later (requires verifying current armed method!)
+                    if (switchPending != null) {
+                        PendingCancelBadge(
+                            label = PendingMatcher.badgeLabel(switchPending),
+                            onCancel = { onCancelChallenge(switchPending.requestId) }
+                        )
+                    } else {
+                        PillButton(
+                            text = "تغيير طريقة الأمان",
+                            icon = Icons.Rounded.SwapHoriz,
+                            onClick = { showSwitchMethodDialog = true },
+                            tone = PillTone.SOFT,
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        } else {
+            // ==================== UNARMED: Clean setup selector ====================
+            item(key = "partner_status") {
+                LiquidGlassCard(strong = true) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        LiquidIconBadge(Icons.Rounded.LockOpen, p.amber)
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text("غير مفعّل بعد — وضع الاختيار الحر", color = p.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
+                            Text("اختر الطريقة المناسبة بالأسفل ثم فعّلها صراحةً، وبعدها ستُخفى الطرق الأخرى لترتيب الواجهة.", color = p.textSecondary, fontSize = 11.5.sp)
+                        }
+                    }
+                }
+            }
+
+            item(key = "partner_modes") {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ModeCard(
+                        title = "تطبيق قَيد",
+                        sub = "الافتراضي",
+                        icon = Icons.Rounded.PhoneAndroid,
+                        selected = draftMode == AccountabilityMode.MOBILE_APP,
+                        modifier = Modifier.weight(1f),
+                        onClick = { draftMode = AccountabilityMode.MOBILE_APP }
+                    )
+                    ModeCard(
+                        title = "رمز الشريك",
+                        sub = "بدون إنترنت",
+                        icon = Icons.Rounded.Key,
+                        selected = draftMode == AccountabilityMode.PARTNER_PIN,
+                        modifier = Modifier.weight(1f),
+                        onClick = { draftMode = AccountabilityMode.PARTNER_PIN }
+                    )
+                    ModeCard(
+                        title = "مؤقت تهدئة",
+                        sub = "مؤقت محمي",
+                        icon = Icons.Rounded.Timer,
+                        selected = draftMode == AccountabilityMode.TIME_DELAY,
+                        modifier = Modifier.weight(1f),
+                        onClick = { draftMode = AccountabilityMode.TIME_DELAY }
+                    )
+                }
+            }
+
+            item(key = "partner_mode_panel") {
+                LiquidGlassCard {
+                    AnimatedContent(
+                        targetState = draftMode,
+                        transitionSpec = {
+                            fadeIn(QaydSprings.SmoothFloat) togetherWith fadeOut(QaydSprings.SmoothFloat)
+                        },
+                        label = "partner_mode_content"
+                    ) { targetMode ->
+                        Column(modifier = Modifier.fillMaxWidth()) {
                             when (targetMode) {
                                 AccountabilityMode.MOBILE_APP -> {
                                     Text("الربط بتطبيق قَيد على جوال شريكك", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
@@ -312,85 +429,57 @@ fun PartnerScreen(
                                             enabled = !busy,
                                             modifier = Modifier.fillMaxWidth()
                                         )
-                                    } else when (acc.partnerLinkStatus) {
-                                        "active" -> {
-                                            Text("مرتبط ومقفل بشريك الأمان ✓", color = p.accentEmerald, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
-                                            Text("الشريك: ${acc.partnerAccountEmail}", color = p.textSecondary, fontSize = 12.sp)
-                                            Spacer(Modifier.height(10.dp))
-                                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                PillButton("مزامنة الآن", onClick = onSyncNow, tone = PillTone.SOFT, compact = true, enabled = !busy)
-                                                PillButton("تجديد رمز الطوارئ", onClick = onRegenerateRecoveryCode, tone = PillTone.SOFT, compact = true, enabled = !busy)
-                                                PillButton("طلب فك الارتباط", onClick = onRequestUnlinkPartner, tone = PillTone.DANGER, compact = true, enabled = !busy)
-                                            }
-                                            AnimatedVisibility(
-                                                visible = unlinkPending != null,
-                                                enter = expandVertically() + fadeIn(),
-                                                exit = shrinkVertically() + fadeOut()
-                                            ) {
-                                                unlinkPending?.let { ch ->
-                                                    Box(modifier = Modifier.padding(top = 8.dp)) {
-                                                        PendingCancelBadge(
-                                                            label = PendingMatcher.badgeLabel(ch),
-                                                            onCancel = { onCancelChallenge(ch.requestId) }
-                                                        )
-                                                    }
-                                                }
-                                            }
+                                    } else if (acc.partnerLinkStatus == "pending") {
+                                        Text("بانتظار قبول الشريك: ${acc.partnerAccountEmail}", color = p.amber, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                        Text("يتحقق التطبيق تلقائياً كل ثوانٍ — فور قبول الشريك من جواله سيُقفل هذا الهاتف.", color = p.textMuted, fontSize = 11.5.sp)
+                                        Spacer(Modifier.height(10.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            PillButton("تحقق الآن", onClick = onSyncNow, compact = true, enabled = !busy)
+                                            PillButton("إلغاء الدعوة", onClick = onCancelPartnerInvite, tone = PillTone.SOFT, compact = true)
                                         }
-                                        "pending" -> {
-                                            Text("بانتظار قبول الشريك: ${acc.partnerAccountEmail}", color = p.amber, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                            Text("لن يُقفل الهاتف إلا بعد قبول الشريك للدعوة من تطبيقه.", color = p.textMuted, fontSize = 11.5.sp)
-                                            Spacer(Modifier.height(10.dp))
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                PillButton("تحقق الآن", onClick = onSyncNow, compact = true, enabled = !busy)
-                                                PillButton("إلغاء الدعوة", onClick = onCancelPartnerInvite, tone = PillTone.SOFT, compact = true)
-                                            }
-                                        }
-                                        else -> {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    "الحساب المؤكّد: ${acc.ownerAccountEmail}",
-                                                    color = p.accentEmerald,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                if (!health.lockArmed) {
-                                                    PillButton(
-                                                        text = "تغيير الحساب",
-                                                        onClick = onOpenAuthScreen,
-                                                        tone = PillTone.SOFT,
-                                                        compact = true,
-                                                        enabled = !busy
-                                                    )
-                                                }
-                                            }
-                                            Spacer(Modifier.height(10.dp))
-                                            QaydTextField(
-                                                value = inviteEmail,
-                                                onValueChange = { inviteEmail = it },
-                                                label = "بريد شريك الأمان (حساب آخر)",
-                                                leadingIcon = Icons.Rounded.AlternateEmail
+                                    } else {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                "الحساب المؤكّد: ${acc.ownerAccountEmail}",
+                                                color = p.accentEmerald,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.weight(1f)
                                             )
-                                            Spacer(Modifier.height(8.dp))
-                                            QaydTextField(
-                                                value = partnerName,
-                                                onValueChange = { partnerName = it },
-                                                label = "اسم الشريك (اختياري)",
-                                                leadingIcon = Icons.Rounded.Person
-                                            )
-                                            Spacer(Modifier.height(12.dp))
                                             PillButton(
-                                                text = "إرسال طلب الربط",
-                                                onClick = { onSendPartnerInvite(inviteEmail, partnerName) },
-                                                enabled = !busy,
-                                                modifier = Modifier.fillMaxWidth()
+                                                text = "تغيير الحساب",
+                                                onClick = onOpenAuthScreen,
+                                                tone = PillTone.SOFT,
+                                                compact = true,
+                                                enabled = !busy
                                             )
                                         }
+                                        Spacer(Modifier.height(10.dp))
+                                        QaydTextField(
+                                            value = inviteEmail,
+                                            onValueChange = { inviteEmail = it },
+                                            label = "بريد شريك الأمان (حساب آخر)",
+                                            leadingIcon = Icons.Rounded.AlternateEmail,
+                                            forceLtr = true
+                                        )
+                                        Spacer(Modifier.height(8.dp))
+                                        QaydTextField(
+                                            value = partnerName,
+                                            onValueChange = { partnerName = it },
+                                            label = "اسم الشريك (اختياري)",
+                                            leadingIcon = Icons.Rounded.Person
+                                        )
+                                        Spacer(Modifier.height(12.dp))
+                                        PillButton(
+                                            text = "إرسال طلب الربط",
+                                            onClick = { onSendPartnerInvite(inviteEmail, partnerName) },
+                                            enabled = !busy,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
                                     }
                                 }
 
@@ -415,8 +504,7 @@ fun PartnerScreen(
                                     )
                                     Spacer(Modifier.height(12.dp))
                                     PillButton(
-                                        text = if (health.lockArmed) "رمز الشريك مفعّل حالياً" else "حفظ وتفعيل رمز الشريك",
-                                        enabled = !health.lockArmed,
+                                        text = "حفظ وتفعيل رمز الشريك",
                                         onClick = {
                                             if (partnerPin.length < 6) onShowToast("يجب أن يتكون رمز الشريك من 6 خانات على الأقل.")
                                             else confirmPinDialog = true
@@ -447,7 +535,7 @@ fun PartnerScreen(
                                     }
                                     Spacer(Modifier.height(12.dp))
                                     PillButton(
-                                        text = if (health.lockArmed && selectedDelay <= acc.timeDelayMinutes) "تفعيل مدة أطول فقط" else "تفعيل مؤقت التهدئة الآن",
+                                        text = "تفعيل مؤقت التهدئة الآن",
                                         onClick = { confirmDelayDialog = true },
                                         modifier = Modifier.fillMaxWidth()
                                     )
@@ -459,23 +547,46 @@ fun PartnerScreen(
             }
         }
 
-        // Tamper alert switch
-        item(key = "partner_tamper") {
-            LiquidGlassCard {
-                QaydToggleRow(
-                    title = "تنبيه الشريك بالعبث داخل تطبيقه",
-                    subtitle = "يرسل إشعاراً فورياً عند محاولة التعطيل أو 3 مخالفات خلال دقيقتين",
-                    checked = cfg.notifyPartnerOnTamper,
-                    onCheckedChange = onToggleTamperAlert,
-                    pendingContent = tamperAlertPending?.let { ch ->
-                        {
-                            PendingCancelBadge(
-                                label = PendingMatcher.badgeLabel(ch),
-                                onCancel = { onCancelChallenge(ch.requestId) }
-                            )
+        // Tamper alert switch (shown when using Qayd App partner mode or unarmed)
+        if (!health.lockArmed || acc.mode == AccountabilityMode.MOBILE_APP) {
+            item(key = "partner_tamper") {
+                LiquidGlassCard {
+                    QaydToggleRow(
+                        title = "تنبيه الشريك بالعبث داخل تطبيقه",
+                        subtitle = "يرسل إشعاراً فورياً عند محاولة التعطيل أو 3 مخالفات خلال دقيقتين",
+                        checked = cfg.notifyPartnerOnTamper,
+                        onCheckedChange = onToggleTamperAlert,
+                        pendingContent = tamperAlertPending?.let { ch ->
+                            {
+                                PendingCancelBadge(
+                                    label = PendingMatcher.badgeLabel(ch),
+                                    onCancel = { onCancelChallenge(ch.requestId) }
+                                )
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        // Quick switch to Partner Hub (so a protected user can ALSO act as partner for others!)
+        item(key = "partner_hub_link") {
+            LiquidGlassCard(strong = false) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        LiquidIconBadge(Icons.Rounded.Groups, p.accentViolet, size = 36.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text("هل أنت شريك أمان لغيرك؟", color = p.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+                            Text("افتح لوحة الأجهزة المرتبطة بك للرد بـ سماح / رفض", color = p.textMuted, fontSize = 11.sp)
                         }
                     }
-                )
+                    PillButton("لوحة الشريك", onClick = onOpenPartnerHub, tone = PillTone.SOFT, compact = true)
+                }
             }
         }
 
@@ -555,6 +666,7 @@ fun PartnerScreen(
                                             onValueChange = { codeInput = it },
                                             label = "رمز الشريك السري الحالي",
                                             isPassword = true,
+                                            forceLtr = true,
                                             leadingIcon = Icons.Rounded.Key
                                         )
                                     }
@@ -574,6 +686,50 @@ fun PartnerScreen(
         item(key = "partner_spacer") { Spacer(Modifier.height(12.dp)) }
     }
 
+    if (showSwitchMethodDialog) {
+        val otherModes = AccountabilityMode.entries.filter { it != acc.mode }
+        QaydGlassDialog(
+            title = "تغيير طريقة الأمان",
+            subtitle = "الطريقة الحالية: ${modeTitle(acc.mode)}",
+            onDismiss = { showSwitchMethodDialog = false },
+            footer = {
+                PillButton("إلغاء", onClick = { showSwitchMethodDialog = false }, tone = PillTone.SOFT, modifier = Modifier.fillMaxWidth())
+            }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "لتغيير طريقة الأمان، يجب تأكيد الطلب عبر «${modeTitle(acc.mode)}» أولاً. بعد الموافقة سيُفك القفل مؤقتاً لإعداد الطريقة الجديدة.",
+                    color = p.textSecondary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 19.sp
+                )
+                otherModes.forEach { target ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(p.chipBg)
+                            .border(1.dp, p.glassBorder, RoundedCornerShape(16.dp))
+                            .liquidClickable(pressedScale = 0.97f) {
+                                showSwitchMethodDialog = false
+                                onRequestSwitchMode(target)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LiquidIconBadge(modeIcon(target), p.accentSky, size = 36.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(modeTitle(target), color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            Text(modeSubtitle(target), color = p.textMuted, fontSize = 11.sp)
+                        }
+                        Icon(Icons.Rounded.SwapHoriz, null, tint = p.accentSky, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+        }
+    }
+
     if (confirmDelayDialog) {
         QaydGlassDialog(
             title = "تأكيد تفعيل مؤقت التهدئة",
@@ -583,6 +739,7 @@ fun PartnerScreen(
                     PillButton("إلغاء", onClick = { confirmDelayDialog = false }, tone = PillTone.SOFT, modifier = Modifier.weight(1f))
                     PillButton("نعم، فعّل القفل", onClick = {
                         confirmDelayDialog = false
+                        showExtendDelayRow = false
                         onActivateAndArmDelay(selectedDelay)
                     }, modifier = Modifier.weight(1.3f))
                 }
@@ -670,6 +827,7 @@ fun PartnerScreen(
                     value = recoveryInput,
                     onValueChange = { recoveryInput = it.uppercase() },
                     label = "XXXX-XXXX-XXXX-XXXX",
+                    forceLtr = true,
                     leadingIcon = Icons.Rounded.Key
                 )
             }
@@ -683,7 +841,6 @@ private fun ModeCard(
     sub: String,
     icon: ImageVector,
     selected: Boolean,
-    isActiveArmed: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
@@ -693,18 +850,14 @@ private fun ModeCard(
         label = "mode_card_bg"
     )
     val borderColor by animateColorAsState(
-        targetValue = when {
-            selected -> p.accentSky
-            isActiveArmed -> p.accentEmerald.copy(alpha = 0.65f)
-            else -> p.glassBorder
-        },
+        targetValue = if (selected) p.accentSky else p.glassBorder,
         label = "mode_card_border"
     )
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
             .background(bg)
-            .border(if (selected || isActiveArmed) 1.5.dp else 1.dp, borderColor, RoundedCornerShape(18.dp))
+            .border(if (selected) 1.5.dp else 1.dp, borderColor, RoundedCornerShape(18.dp))
             .liquidClickable(pressedScale = 0.94f, onClick = onClick)
             .padding(vertical = 12.dp, horizontal = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -712,21 +865,11 @@ private fun ModeCard(
         Icon(
             icon,
             contentDescription = null,
-            tint = when {
-                isActiveArmed -> p.accentEmerald
-                selected -> p.accentSky
-                else -> p.textSecondary
-            },
+            tint = if (selected) p.accentSky else p.textSecondary,
             modifier = Modifier.size(22.dp)
         )
         Spacer(Modifier.height(4.dp))
         Text(title, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-        Text(
-            sub,
-            color = if (isActiveArmed) p.accentEmerald else p.textMuted,
-            fontSize = 10.sp,
-            fontWeight = if (isActiveArmed) FontWeight.Bold else FontWeight.Normal,
-            maxLines = 1
-        )
+        Text(sub, color = p.textMuted, fontSize = 10.sp, maxLines = 1)
     }
 }

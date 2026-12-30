@@ -36,7 +36,18 @@ class QaydHealthWorker(
             }
         }
         if (cfg.accountability.deviceTokenEnc.isNotBlank()) {
-            runCatching { app.partnerCloudManager.syncProtectedDevice() }
+            runCatching {
+                val resp = app.partnerCloudManager.syncProtectedDevice()
+                if (resp.ok && resp.json.optBoolean("ok", false)) {
+                    val link = resp.json.optJSONObject("link")
+                    if (link != null) {
+                        val transition = app.partnerCloudManager.applyLinkUpdateFromSync(link)
+                        if (transition == "activated" && app.configStore.get().appRole != AppRole.PARTNER_ONLY) {
+                            DeviceAdminPolicyHelper.applyMaximumLockIfOwner(applicationContext, app.configStore.get())
+                        }
+                    }
+                }
+            }
         }
 
         if (cfg.appRole == AppRole.PARTNER_ONLY) {

@@ -8,6 +8,7 @@ object SupabaseConfig {
     const val SUPABASE_URL = "https://iudbirarabbqpyrlptbx.supabase.co"
     const val SUPABASE_ANON_KEY = "sb_publishable_gVnYkYrirXbi1eoOJPU_Yw_Cw9hfHov"
     const val SUPABASE_HOST = "iudbirarabbqpyrlptbx.supabase.co"
+    const val AUTH_REDIRECT_URL = "qayd://auth/confirm"
 
     fun isConfigured(): Boolean =
         SUPABASE_URL.startsWith("https://") &&

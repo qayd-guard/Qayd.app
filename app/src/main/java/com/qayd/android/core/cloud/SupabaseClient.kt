@@ -7,6 +7,7 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 
@@ -125,7 +126,8 @@ object SupabaseClient {
         if (displayName.isNotBlank()) {
             req.put("data", JSONObject().put("display_name", displayName.trim()))
         }
-        val r = postJson("/auth/v1/signup", req)
+        val redirectEnc = URLEncoder.encode(SupabaseConfig.AUTH_REDIRECT_URL, Charsets.UTF_8.name())
+        val r = postJson("/auth/v1/signup?redirect_to=$redirectEnc", req)
         if (!r.ok) return AuthSessionResult(false, error = r.error.ifBlank { "فشل إنشاء الحساب." })
         val access = r.json.optString("access_token")
         val refresh = r.json.optString("refresh_token")
@@ -138,6 +140,53 @@ object SupabaseClient {
             email = u?.optString("email").orEmpty().ifBlank { email.trim().lowercase() },
             emailConfirmationRequired = access.isBlank()
         )
+    }
+
+    suspend fun getUser(accessToken: String, refreshToken: String = ""): AuthSessionResult = withContext(Dispatchers.IO) {
+        if (!SupabaseConfig.isConfigured() || accessToken.isBlank()) {
+            return@withContext AuthSessionResult(false, error = "تعذّر التحقق من الجلسة.")
+        }
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URL("${SupabaseConfig.SUPABASE_URL.trimEnd('/')}/auth/v1/user")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5_000
+                readTimeout = 10_000
+                useCaches = false
+                setRequestProperty("apikey", SupabaseConfig.SUPABASE_ANON_KEY)
+                setRequestProperty("Authorization", "Bearer $accessToken")
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = if (stream != null) {
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+            } else ""
+            val parsed = runCatching { JSONObject(text) }.getOrDefault(JSONObject())
+            if (code !in 200..299) {
+                val err = parsed.optString("error_description")
+                    .ifBlank { parsed.optString("msg") }
+                    .ifBlank { parsed.optString("message") }
+                    .ifBlank { "HTTP $code" }
+                return@withContext AuthSessionResult(false, error = err)
+            }
+            val userId = parsed.optString("id")
+            val email = parsed.optString("email").trim().lowercase()
+            if (userId.isBlank() && email.isBlank()) {
+                return@withContext AuthSessionResult(false, error = "تعذّر قراءة بيانات الحساب المؤكّد.")
+            }
+            AuthSessionResult(
+                ok = true,
+                accessToken = accessToken,
+                refreshToken = refreshToken,
+                userId = userId,
+                email = email
+            )
+        } catch (_: Exception) {
+            AuthSessionResult(false, error = "تعذّر الاتصال بخادم قَيد — تحقق من اتصال الإنترنت.")
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     suspend fun refreshSession(refreshToken: String): AuthSessionResult {
@@ -158,6 +207,8 @@ object SupabaseClient {
         )
     }
 
-    suspend fun resetPassword(email: String): CloudHttpResponse =
-        postJson("/auth/v1/recover", JSONObject().put("email", email.trim().lowercase()))
+    suspend fun resetPassword(email: String): CloudHttpResponse {
+        val redirectEnc = URLEncoder.encode(SupabaseConfig.AUTH_REDIRECT_URL, Charsets.UTF_8.name())
+        return postJson("/auth/v1/recover?redirect_to=$redirectEnc", JSONObject().put("email", email.trim().lowercase()))
+    }
 }

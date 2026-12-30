@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
         if (intent?.getBooleanExtra(QaydFirebaseMessagingService.EXTRA_OPEN_PARTNER_HUB, false) == true) {
             openPartnerHubCounter.intValue += 1
         }
+        handleDeepLinkIfPresent(intent)
 
         setContent {
             val cfg by vm.config.collectAsState()
@@ -70,6 +71,15 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         if (intent.getBooleanExtra(QaydFirebaseMessagingService.EXTRA_OPEN_PARTNER_HUB, false)) {
             openPartnerHubCounter.intValue += 1
+        }
+        handleDeepLinkIfPresent(intent)
+    }
+
+    private fun handleDeepLinkIfPresent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme.equals("qayd", ignoreCase = true) && data.host.equals("auth", ignoreCase = true)) {
+            vm.handleAuthDeepLink(data.toString())
+            intent.data = null
         }
     }
 

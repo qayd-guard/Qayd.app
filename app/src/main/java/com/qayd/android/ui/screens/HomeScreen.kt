@@ -73,7 +73,8 @@ fun HomeScreen(
     onRequestAccessibility: () -> Unit,
     onRequestDeviceAdmin: () -> Unit,
     onRequestBatteryIgnore: () -> Unit,
-    onRequestOverlay: () -> Unit
+    onRequestOverlay: () -> Unit,
+    onRestoreProtection: () -> Unit
 ) {
     val p = LocalQaydPalette.current
     var quoteDraft by remember(cfg.motivationalMessage) { mutableStateOf(cfg.motivationalMessage) }
@@ -95,6 +96,35 @@ fun HomeScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        if (!health.protectionEnabled) {
+            item(key = "home_protection_paused") {
+                LiquidGlassCard(strong = true) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LiquidIconBadge(Icons.Rounded.ErrorOutline, p.danger)
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("الحماية متوقفة حالياً", color = p.danger, fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)
+                            Text(
+                                "التطبيقات والمواقع المحظورة لن تُمنع حتى تُعيد تفعيل الحماية.",
+                                color = p.textSecondary,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    PillButton(
+                        text = "إعادة تفعيل الحماية الآن",
+                        onClick = onRestoreProtection,
+                        tone = PillTone.EMERALD,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+
         // Permissions & Protection Readiness Banner
         item(key = "home_health") {
             LiquidGlassCard(strong = true) {

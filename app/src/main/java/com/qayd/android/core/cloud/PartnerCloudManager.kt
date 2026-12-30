@@ -1,6 +1,7 @@
 package com.qayd.android.core.cloud
 
 import android.os.Build
+import com.qayd.android.core.model.AccountabilityMode
 import com.qayd.android.core.model.AppRole
 import com.qayd.android.core.security.KeystoreCrypto
 import com.qayd.android.core.security.PartnerCrypto
@@ -528,6 +529,66 @@ class PartnerCloudManager(private val store: SecureConfigStore) {
             JSONObject().put("op", "sync"),
             deviceToken = devToken
         )
+    }
+
+    /**
+     * Applies server link state atomically.
+     * Whenever the server reports an active partner link with a valid 128-hex ECDSA P-256 key,
+     * ALWAYS enforce mode = MOBILE_APP, isArmed = true, protectionEnabled = true, and
+     * strictTamperLock = true so nothing can silently stay unlocked after linking!
+     *
+     * Returns: "activated" | "revoked" | "unchanged"
+     */
+    fun applyLinkUpdateFromSync(link: JSONObject): String {
+        val st = link.optString("status", "none")
+        val linkId = link.optString("id")
+        val pEmail = link.optString("partnerEmail")
+        val pName = link.optString("partnerName")
+        val pPub = link.optString("partnerSignPubKeyXYHex")
+        val pKeyId = link.optString("partnerKeyId")
+        val prevCfg = store.get()
+        val oldStatus = prevCfg.accountability.partnerLinkStatus
+
+        if (st == "active" && linkId.isNotBlank() && pPub.length == 128) {
+            val wasNotFullyLocked = oldStatus != "active" ||
+                !prevCfg.accountability.isArmed ||
+                prevCfg.accountability.mode != AccountabilityMode.MOBILE_APP ||
+                !prevCfg.protectionEnabled ||
+                !prevCfg.strictTamperLock ||
+                prevCfg.accountability.partnerSignPubKeyHex != pPub
+            store.updateConfig { c ->
+                c.copy(
+                    protectionEnabled = true,
+                    strictTamperLock = true,
+                    accountability = c.accountability.copy(
+                        mode = AccountabilityMode.MOBILE_APP,
+                        isArmed = true,
+                        partnerLinkStatus = "active",
+                        partnerLinkId = linkId,
+                        partnerAccountEmail = pEmail,
+                        partnerName = pName.ifBlank { c.accountability.partnerName },
+                        partnerSignPubKeyHex = pPub,
+                        partnerKeyId = pKeyId
+                    )
+                )
+            }
+            return if (wasNotFullyLocked) "activated" else "unchanged"
+        }
+
+        if (st in listOf("revoked", "rejected", "expired") && oldStatus in listOf("active", "pending")) {
+            store.updateConfig { c ->
+                c.copy(
+                    accountability = c.accountability.copy(
+                        partnerLinkStatus = st,
+                        isArmed = if (st == "revoked") false else c.accountability.isArmed,
+                        partnerSignPubKeyHex = if (st == "revoked") "" else c.accountability.partnerSignPubKeyHex,
+                        partnerKeyId = if (st == "revoked") "" else c.accountability.partnerKeyId
+                    )
+                )
+            }
+            return if (st == "revoked") "revoked" else "unchanged"
+        }
+        return "unchanged"
     }
 
     private fun <T> parseArray(arr: JSONArray?, mapper: (JSONObject) -> T): List<T> {

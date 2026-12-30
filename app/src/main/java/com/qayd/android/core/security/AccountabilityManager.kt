@@ -50,9 +50,7 @@ class AccountabilityManager(
     }
 
     fun isLockArmed(): Boolean {
-        val cfg = store.get()
-        if (!cfg.strictTamperLock) return false
-        val acc = cfg.accountability
+        val acc = store.get().accountability
         return when (acc.mode) {
             AccountabilityMode.MOBILE_APP ->
                 acc.partnerLinkStatus == "active" &&

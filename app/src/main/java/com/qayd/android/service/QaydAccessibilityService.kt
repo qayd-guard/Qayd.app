@@ -170,22 +170,39 @@ class QaydAccessibilityService : AccessibilityService() {
         }
 
         // Brief grace window right after dismissing with Back so the departing frame doesn't re-fire
+        // NOTE: NEVER let this grace window skip explicit blocked apps, TikTok, Focus, or tamper guard!
         val nowMs = System.currentTimeMillis()
         val isTamperApp = pkg in DomainRules.SETTINGS_PACKAGES || pkg in DomainRules.PACKAGE_INSTALLER_PACKAGES
-        if (!isTamperApp && nowMs < ignoreEventsUntilMs) {
-            return
-        }
+        val isHardBlockedApp = !isProtectedCorePackage(pkg) && (
+            pkg in cfg.blockedApps ||
+                (cfg.blockTikTok && pkg in DomainRules.TIKTOK_PACKAGES) ||
+                (cfg.blockUnsupportedBrowsers && pkg !in DomainRules.SUPPORTED_BROWSER_MAP && pkg in cachedBrowserPackages) ||
+                (pkg in DomainRules.SUPPORTED_BROWSER_MAP && pkg !in cfg.allowedBrowsers)
+            )
+        val inGraceWindow = !isTamperApp && !isHardBlockedApp && nowMs < ignoreEventsUntilMs
 
         // Resolve real foreground app when events originate from an IME keyboard
         val isImeEvent = pkg in cachedImePackages || IME_PKG_REGEX.containsMatchIn(pkg)
         if (isImeEvent) {
-            if (!cfg.blockWhileTyping) return
-            if (event.isPassword || event.source?.isPassword == true) return
             val rootPkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
             val effectivePkg = rootPkg?.takeIf {
                 it.isNotBlank() && it != packageName && it !in cachedImePackages && !IME_PKG_REGEX.containsMatchIn(it)
             } ?: lastForegroundAppPkg
             if (effectivePkg.isBlank() || effectivePkg == packageName || isProtectedCorePackage(effectivePkg)) return
+            if (effectivePkg in cfg.blockedApps) {
+                triggerBlockInstant(
+                    app = app,
+                    cfg = cfg,
+                    pkg = effectivePkg,
+                    category = "تطبيق محظور",
+                    detail = "التطبيق (${appLabel(effectivePkg)}) موجود في قائمة التطبيقات المحظورة.",
+                    recovery = BlockRecovery.GoHome(),
+                    isTamper = false
+                )
+                return
+            }
+            if (inGraceWindow || !cfg.blockWhileTyping) return
+            if (event.isPassword || event.source?.isPassword == true) return
             val imeText = collectEventOnlyText(event)
             if (imeText.length < 2) return
             val imeEngine = ensureCompiled(cfg)
@@ -221,6 +238,8 @@ class QaydAccessibilityService : AccessibilityService() {
                 }
             }
         }
+
+        if (inGraceWindow) return
 
         val engine = ensureCompiled(cfg)
 
@@ -975,6 +994,9 @@ class QaydAccessibilityService : AccessibilityService() {
         if (isTamper || recovery is BlockRecovery.GoHome) {
             performGlobalAction(GLOBAL_ACTION_BACK)
             performGlobalAction(GLOBAL_ACTION_HOME)
+            mainHandler.postDelayed({
+                performGlobalAction(GLOBAL_ACTION_HOME)
+            }, 120L)
         } else if (!cfg.showBlockScreen) {
             executeRecoveryOnDismiss()
         }
