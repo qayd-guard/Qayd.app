@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.qayd.android.BuildConfig
@@ -16,6 +17,81 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+
+/**
+ * Process-local, short-lived allow window so Qayd's own anti-uninstall guard lets
+ * ONLY Qayd's cryptographically verified self-update dialog (and its one-time
+ * "Install unknown apps" permission screen) pass through — while STILL blocking
+ * every uninstall / delete / disable / force-stop / clear-data attempt instantly!
+ */
+object SelfUpdateGuard {
+    private const val DEFAULT_WINDOW_MS = 120_000L
+
+    @Volatile
+    private var selfUpdateAllowedUntilElapsedMs: Long = 0L
+
+    @Volatile
+    private var unknownSourcesAllowedUntilElapsedMs: Long = 0L
+
+    private val UNINSTALL_REJECT_CUES = listOf(
+        "الغاء التثبيت", "الغاء تثبيت", "uninstall",
+        "حذف", "delete", "ازاله", "remove",
+        "تعطيل", "disable", "ايقاف اجباري", "force stop",
+        "مسح البيانات", "clear data", "clear storage"
+    )
+
+    private val UNKNOWN_SOURCES_REJECT_CUES = listOf(
+        "الغاء التثبيت", "الغاء تثبيت", "uninstall",
+        "حذف", "delete", "ايقاف اجباري", "force stop",
+        "مسح البيانات", "clear data", "clear storage"
+    )
+
+    private val UPDATE_INSTALL_ALLOW_CUES = listOf(
+        "تحديث", "update", "تثبيت", "install",
+        "تحضير", "staging", "preparing",
+        "تم تثبيت", "تم تحديث"
+    )
+
+    private val UNKNOWN_SOURCES_ALLOW_CUES = listOf(
+        "مصادر غير معروفه", "تطبيقات غير معروفه", "التطبيقات غير المعروفه",
+        "من هذا المصدر", "unknown apps", "unknown sources", "this source"
+    )
+
+    fun allowSelfUpdateWindow(durationMs: Long = DEFAULT_WINDOW_MS) {
+        selfUpdateAllowedUntilElapsedMs = SystemClock.elapsedRealtime() + durationMs
+    }
+
+    fun allowUnknownSourcesWindow(durationMs: Long = DEFAULT_WINDOW_MS) {
+        unknownSourcesAllowedUntilElapsedMs = SystemClock.elapsedRealtime() + durationMs
+    }
+
+    fun clear() {
+        selfUpdateAllowedUntilElapsedMs = 0L
+        unknownSourcesAllowedUntilElapsedMs = 0L
+    }
+
+    fun isSelfUpdateDialogAllowed(
+        screenTextNorm: String,
+        nowElapsedMs: Long = SystemClock.elapsedRealtime(),
+        allowedUntilElapsedMs: Long = selfUpdateAllowedUntilElapsedMs
+    ): Boolean {
+        if (allowedUntilElapsedMs <= 0L || nowElapsedMs >= allowedUntilElapsedMs) return false
+        if (screenTextNorm.isBlank()) return false
+        if (UNINSTALL_REJECT_CUES.any { screenTextNorm.contains(it) }) return false
+        return UPDATE_INSTALL_ALLOW_CUES.any { screenTextNorm.contains(it) }
+    }
+
+    fun isUnknownSourcesSettingsAllowed(
+        screenTextNorm: String,
+        nowElapsedMs: Long = SystemClock.elapsedRealtime(),
+        allowedUntilElapsedMs: Long = unknownSourcesAllowedUntilElapsedMs
+    ): Boolean {
+        if (allowedUntilElapsedMs <= 0L || nowElapsedMs >= allowedUntilElapsedMs) return false
+        if (screenTextNorm.isBlank()) return false
+        if (UNKNOWN_SOURCES_REJECT_CUES.any { screenTextNorm.contains(it) }) return false
+        return UNKNOWN_SOURCES_ALLOW_CUES.any { screenTextNorm.contains(it) }
+    }
+}
 
 data class UpdateStatus(
     val checked: Boolean = false,
@@ -281,6 +357,7 @@ object AndroidUpdateManager {
     /** Returns true if installer launched, false if user must first enable "Install unknown apps". */
     fun launchApkInstaller(context: Context, apkFile: File): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            SelfUpdateGuard.allowUnknownSourcesWindow()
             val permIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}")
@@ -293,6 +370,8 @@ object AndroidUpdateManager {
             "${context.packageName}.fileprovider",
             apkFile
         )
+        // Only called after ECDSA P-256 signature + SHA-256 verification succeeded!
+        SelfUpdateGuard.allowSelfUpdateWindow()
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)

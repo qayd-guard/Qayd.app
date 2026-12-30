@@ -22,6 +22,7 @@ import com.qayd.android.core.model.FocusEvaluator
 import com.qayd.android.core.model.KeywordMatcher
 import com.qayd.android.core.model.QaydConfig
 import com.qayd.android.core.security.ClockGuard
+import com.qayd.android.core.security.SelfUpdateGuard
 import com.qayd.android.receiver.QaydPackageReceiver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -653,14 +654,22 @@ class QaydAccessibilityService : AccessibilityService() {
         }
 
         // Path 2: Fast Compose-safe BFS fallback (crucial for Android 14/15 Settings SpaActivity!)
+        val cachedScreenNorm: String by lazy {
+            KeywordMatcher.normalizeText(
+                "$eventTextNorm ${collectTamperScreenTextFast(roots, maxNodes = 95)}"
+            )
+        }
         if (!targetsQayd || !hasDangerCue) {
-            val screenTextNorm = KeywordMatcher.normalizeText(collectTamperScreenTextFast(roots, maxNodes = 95))
-            if (!targetsQayd) targetsQayd = containsQaydIdentity(screenTextNorm)
-            if (!hasDangerCue) hasDangerCue = hasTamperDangerCue(screenTextNorm)
+            if (!targetsQayd) targetsQayd = containsQaydIdentity(cachedScreenNorm)
+            if (!hasDangerCue) hasDangerCue = hasTamperDangerCue(cachedScreenNorm)
         }
 
-        // 1. Package Installer / Uninstaller confirmation dialog targeting Qayd -> INSTANT kick!
+        // 1. Package Installer / Uninstaller dialog targeting Qayd:
+        //    Allow ONLY Qayd's own verified self-update dialog (never uninstall/delete/disable)!
         if (pkg in DomainRules.PACKAGE_INSTALLER_PACKAGES && targetsQayd) {
+            if (SelfUpdateGuard.isSelfUpdateDialogAllowed(cachedScreenNorm)) {
+                return false
+            }
             blockTamperInstant(app, cfg, pkg, "تم منع إلغاء تثبيت تطبيق قَيد — اطلب إذن شريك الأمان من داخل التطبيق.")
             return true
         }
@@ -677,6 +686,10 @@ class QaydAccessibilityService : AccessibilityService() {
                 !cls.contains("SubSettings") && !cls.contains("Details") && !cls.contains("AppInfo") && !cls.contains("SpaActivity")
 
             if (!isTopLevelHome && targetsQayd) {
+                // Allow the one-time "Install unknown apps" permission page ONLY during Qayd's own update flow
+                if (SelfUpdateGuard.isUnknownSourcesSettingsAllowed(cachedScreenNorm)) {
+                    return false
+                }
                 val isCriticalSettingsScreen =
                     cls.contains("InstalledAppDetails", ignoreCase = true) ||
                         cls.contains("AppInfo", ignoreCase = true) ||

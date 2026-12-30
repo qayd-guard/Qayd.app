@@ -1,7 +1,9 @@
 package com.qayd.android
 
+import com.qayd.android.core.model.KeywordMatcher
 import com.qayd.android.core.security.AndroidUpdateManager
 import com.qayd.android.core.security.PartnerCrypto
+import com.qayd.android.core.security.SelfUpdateGuard
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -89,5 +91,38 @@ class UpdateManagerTest {
                 AndroidUpdateManager.UPDATE_PUBLIC_KEY_XY_HEX
             )
         )
+    }
+
+    @Test
+    fun selfUpdateGuardAllowsOnlyVerifiedUpdateDialogsAndNeverUninstall() {
+        val now = 10_000L
+        val until = now + 120_000L
+
+        val arUpdateDialog = KeywordMatcher.normalizeText("قَيد هل المطلوب تحديث هذا التطبيق؟ إلغاء تحديث")
+        val enUpdateDialog = KeywordMatcher.normalizeText("Qayd Do you want to update this app? Cancel Update")
+        val stagingDialog = KeywordMatcher.normalizeText("قَيد جارٍ تحضير التطبيق")
+        val arUninstallDialog = KeywordMatcher.normalizeText("قَيد هل تريد إلغاء تثبيت هذا التطبيق؟ إلغاء موافق")
+        val enUninstallDialog = KeywordMatcher.normalizeText("Qayd Do you want to uninstall this app? Cancel OK")
+        val unknownSourcesAr = KeywordMatcher.normalizeText("قَيد تثبيت التطبيقات غير المعروفة السماح من هذا المصدر")
+        val appInfoPage = KeywordMatcher.normalizeText("قَيد معلومات التطبيق إلغاء التثبيت إيقاف إجباري")
+
+        // Expired / inactive window MUST block everything
+        assertFalse(SelfUpdateGuard.isSelfUpdateDialogAllowed(arUpdateDialog, now, 0L))
+        assertFalse(SelfUpdateGuard.isSelfUpdateDialogAllowed(arUpdateDialog, until + 1L, until))
+
+        // Active window ALLOWS genuine update / staging dialogs (bare "إلغاء" = Cancel MUST be allowed!)
+        assertTrue(SelfUpdateGuard.isSelfUpdateDialogAllowed(arUpdateDialog, now, until))
+        assertTrue(SelfUpdateGuard.isSelfUpdateDialogAllowed(enUpdateDialog, now, until))
+        assertTrue(SelfUpdateGuard.isSelfUpdateDialogAllowed(stagingDialog, now, until))
+
+        // Active window MUST STILL BLOCK any uninstall/tamper dialog!
+        assertFalse(SelfUpdateGuard.isSelfUpdateDialogAllowed(arUninstallDialog, now, until))
+        assertFalse(SelfUpdateGuard.isSelfUpdateDialogAllowed(enUninstallDialog, now, until))
+        assertFalse(SelfUpdateGuard.isSelfUpdateDialogAllowed(appInfoPage, now, until))
+
+        // Unknown-sources Settings page allowed ONLY during unknown-sources window
+        assertFalse(SelfUpdateGuard.isUnknownSourcesSettingsAllowed(unknownSourcesAr, now, 0L))
+        assertTrue(SelfUpdateGuard.isUnknownSourcesSettingsAllowed(unknownSourcesAr, now, until))
+        assertFalse(SelfUpdateGuard.isUnknownSourcesSettingsAllowed(appInfoPage, now, until))
     }
 }
