@@ -2,7 +2,6 @@ package com.qayd.android.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +18,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -29,8 +27,6 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -44,13 +40,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.qayd.android.core.model.DomainRules
+import com.qayd.android.core.model.PendingChallenge
 import com.qayd.android.core.model.QaydConfig
 import com.qayd.android.ui.HealthState
+import com.qayd.android.ui.PendingMatcher
 import com.qayd.android.ui.components.LiquidGlassCard
 import com.qayd.android.ui.components.LiquidIconBadge
+import com.qayd.android.ui.components.PendingCancelBadge
 import com.qayd.android.ui.components.PillButton
 import com.qayd.android.ui.components.PillTone
+import com.qayd.android.ui.components.QaydTextField
 import com.qayd.android.ui.components.QaydToggleRow
+import com.qayd.android.ui.components.liquidClickable
 import com.qayd.android.ui.theme.LocalQaydPalette
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -58,8 +60,10 @@ import com.qayd.android.ui.theme.LocalQaydPalette
 fun HomeScreen(
     cfg: QaydConfig,
     health: HealthState,
+    pending: List<PendingChallenge>,
     busy: Boolean,
     onToggle: (field: String, value: Boolean, label: String) -> Unit,
+    onCancelChallenge: (String) -> Unit,
     onUpdateBlocklist: () -> Unit,
     onSaveQuote: (String) -> Unit,
     onSetShowBlockScreen: (Boolean) -> Unit,
@@ -75,13 +79,24 @@ fun HomeScreen(
     var quoteDraft by remember(cfg.motivationalMessage) { mutableStateOf(cfg.motivationalMessage) }
     var redirectDraft by remember(cfg.redirectUrlOnBlock) { mutableStateOf(cfg.redirectUrlOnBlock) }
 
+    @Composable
+    fun pendingSlot(field: String): (@Composable () -> Unit)? {
+        val ch = PendingMatcher.findForFlag(pending, field) ?: return null
+        return {
+            PendingCancelBadge(
+                label = PendingMatcher.badgeLabel(ch),
+                onCancel = { onCancelChallenge(ch.requestId) }
+            )
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Permissions & Protection Readiness Banner (DNS VPN removed!)
-        item {
+        // Permissions & Protection Readiness Banner
+        item(key = "home_health") {
             LiquidGlassCard(strong = true) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -126,7 +141,7 @@ fun HomeScreen(
         }
 
         // SECTION 1: Content Blocking
-        item {
+        item(key = "home_content") {
             LiquidGlassCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -155,90 +170,102 @@ fun HomeScreen(
                     title = "تصفية المواقع الإباحية",
                     subtitle = "حجب النطاقات الإباحية تلقائياً داخل المتصفحات (${health.blocklistCount} نطاق)",
                     checked = cfg.blockAdultSites,
-                    onCheckedChange = { onToggle("blockAdultSites", it, "تصفية المواقع الإباحية") }
+                    onCheckedChange = { onToggle("blockAdultSites", it, "تصفية المواقع الإباحية") },
+                    pendingContent = pendingSlot("blockAdultSites")
                 )
                 DividerSoft()
                 QaydToggleRow(
                     title = "حظر الكلمات أثناء الكتابة",
                     subtitle = "يرصد ويحظر الكلمات فوراً داخل حقول البحث والإدخال (يستثني كلمات المرور)",
                     checked = cfg.blockWhileTyping,
-                    onCheckedChange = { onToggle("blockWhileTyping", it, "حظر الكلمات أثناء الكتابة") }
+                    onCheckedChange = { onToggle("blockWhileTyping", it, "حظر الكلمات أثناء الكتابة") },
+                    pendingContent = pendingSlot("blockWhileTyping")
                 )
                 DividerSoft()
                 QaydToggleRow(
-                    title = "البحث الآمن في 8 محركات بحث",
-                    subtitle = "Google · Bing · DuckDuckGo · Brave · Ecosia · Qwant · Yandex · Yahoo",
+                    title = "البحث الآمن في محركات البحث",
+                    subtitle = "يشمل جميع نطاقات Google الإقليمية:\n\u200EGoogle · Bing · DuckDuckGo · Brave · Ecosia · Qwant · Yahoo\u200E",
                     checked = cfg.enforceSafeSearch,
-                    onCheckedChange = { onToggle("enforceSafeSearch", it, "البحث الآمن") }
+                    onCheckedChange = { onToggle("enforceSafeSearch", it, "البحث الآمن") },
+                    pendingContent = pendingSlot("enforceSafeSearch")
                 )
                 DividerSoft()
                 QaydToggleRow(
                     title = "حظر بحث الصور والفيديوهات",
-                    subtitle = "يدعم العربية والإنجليزية ولغات متعددة لمنع تبويبات الصور والفيديو",
+                    subtitle = "يحوّل البحث تلقائياً لتبويب «الكل» لنفس الكلمة لمنع التكرار",
                     checked = cfg.blockImageVideoSearch,
-                    onCheckedChange = { onToggle("blockImageVideoSearch", it, "حظر بحث الصور والفيديو") }
+                    onCheckedChange = { onToggle("blockImageVideoSearch", it, "حظر بحث الصور والفيديو") },
+                    pendingContent = pendingSlot("blockImageVideoSearch")
                 )
                 DividerSoft()
                 QaydToggleRow(
                     title = "حظر YouTube Shorts",
-                    subtitle = "يشمل YouTube الرسمي وVanced وReVanced",
+                    subtitle = "يشمل YouTube الرسمي وVanced وReVanced وRVX والمتصفحات",
                     checked = cfg.blockYouTubeShorts,
-                    onCheckedChange = { onToggle("blockYouTubeShorts", it, "حظر YouTube Shorts") }
+                    onCheckedChange = { onToggle("blockYouTubeShorts", it, "حظر YouTube Shorts") },
+                    pendingContent = pendingSlot("blockYouTubeShorts")
                 )
                 DividerSoft()
                 QaydToggleRow(
                     title = "حظر Instagram Reels",
                     subtitle = "منع مقاطع الريلز داخل التطبيق والمتصفح",
                     checked = cfg.blockInstagramReels,
-                    onCheckedChange = { onToggle("blockInstagramReels", it, "حظر Instagram Reels") }
+                    onCheckedChange = { onToggle("blockInstagramReels", it, "حظر Instagram Reels") },
+                    pendingContent = pendingSlot("blockInstagramReels")
                 )
                 DividerSoft()
                 QaydToggleRow(
                     title = "حظر بحث واستكشاف Instagram",
                     subtitle = "منع تبويب البحث والاستكشاف (بالعربية والإنجليزية ولغات أخرى)",
                     checked = cfg.blockInstagramSearch,
-                    onCheckedChange = { onToggle("blockInstagramSearch", it, "حظر بحث Instagram") }
+                    onCheckedChange = { onToggle("blockInstagramSearch", it, "حظر بحث Instagram") },
+                    pendingContent = pendingSlot("blockInstagramSearch")
                 )
                 DividerSoft()
                 QaydToggleRow(
                     title = "حظر Facebook Reels",
-                    subtitle = "منع مقاطع الريلز داخل Facebook",
+                    subtitle = "منع مقاطع الريلز داخل Facebook والمتصفح",
                     checked = cfg.blockFacebookReels,
-                    onCheckedChange = { onToggle("blockFacebookReels", it, "حظر Facebook Reels") }
+                    onCheckedChange = { onToggle("blockFacebookReels", it, "حظر Facebook Reels") },
+                    pendingContent = pendingSlot("blockFacebookReels")
                 )
                 DividerSoft()
                 QaydToggleRow(
                     title = "حظر TikTok",
                     subtitle = "يمنع التطبيق ونطاقات TikTok داخل المتصفحات",
                     checked = cfg.blockTikTok,
-                    onCheckedChange = { onToggle("blockTikTok", it, "حظر TikTok") }
+                    onCheckedChange = { onToggle("blockTikTok", it, "حظر TikTok") },
+                    pendingContent = pendingSlot("blockTikTok")
                 )
                 DividerSoft()
                 QaydToggleRow(
                     title = "حظر Snapchat Stories و Spotlight",
-                    subtitle = "يمنع قصص وأضواء سناب شات",
+                    subtitle = "يمنع قصص وأضواء سناب شات داخل التطبيق والمتصفح",
                     checked = cfg.blockSnapchatStories,
-                    onCheckedChange = { onToggle("blockSnapchatStories", it, "حظر قصص Snapchat") }
+                    onCheckedChange = { onToggle("blockSnapchatStories", it, "حظر قصص Snapchat") },
+                    pendingContent = pendingSlot("blockSnapchatStories")
                 )
                 DividerSoft()
                 QaydToggleRow(
                     title = "حظر قنوات واتساب",
-                    subtitle = "يشمل واتساب العادي وواتساب الأعمال",
+                    subtitle = "يشمل واتساب العادي وواتساب الأعمال مع إبقاء الدردشات والحالة",
                     checked = cfg.blockWhatsAppChannels,
-                    onCheckedChange = { onToggle("blockWhatsAppChannels", it, "حظر قنوات واتساب") }
+                    onCheckedChange = { onToggle("blockWhatsAppChannels", it, "حظر قنوات واتساب") },
+                    pendingContent = pendingSlot("blockWhatsAppChannels")
                 )
                 DividerSoft()
                 QaydToggleRow(
-                    title = "حظر بحث تيليجرام",
-                    subtitle = "يشمل تيليجرام الرسمي والمشتقات مثل Telegram X",
+                    title = "حظر البحث العام في تيليجرام",
+                    subtitle = "يمنع القنوات والمنشورات العامة مع محاولة إبقاء البحث داخل محادثاتك",
                     checked = cfg.blockTelegramSearch,
-                    onCheckedChange = { onToggle("blockTelegramSearch", it, "حظر بحث تيليجرام") }
+                    onCheckedChange = { onToggle("blockTelegramSearch", it, "حظر بحث تيليجرام") },
+                    pendingContent = pendingSlot("blockTelegramSearch")
                 )
             }
         }
 
-        // SECTION 2: Advanced Blocking & Maximum Anti-Uninstall Protection
-        item {
+        // SECTION 2: Advanced Blocking & Anti-Uninstall Protection
+        item(key = "home_advanced") {
             LiquidGlassCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     LiquidIconBadge(Icons.Rounded.Shield, p.accentSky)
@@ -252,23 +279,26 @@ fun HomeScreen(
                 DividerSoft()
                 QaydToggleRow(
                     title = "الحماية القصوى ضد الحذف والعبث",
-                    subtitle = "تغطي شاشة معلومات التطبيق وإلغاء التثبيت ومدير الجهاز والوقت بتراكب فوري",
+                    subtitle = "تغطي شاشة معلومات التطبيق وإلغاء التثبيت ومدير الجهاز فوراً بتراكب حاجب",
                     checked = cfg.strictTamperLock,
-                    onCheckedChange = { onToggle("strictTamperLock", it, "الحماية القصوى من الحذف") }
+                    onCheckedChange = { onToggle("strictTamperLock", it, "الحماية القصوى من الحذف") },
+                    pendingContent = pendingSlot("strictTamperLock")
                 )
                 DividerSoft()
                 QaydToggleRow(
                     title = "منع المتصفحات غير المدعومة",
-                    subtitle = "يسمح فقط بالمتصفحات الخاضعة لمراقبة قَيد (${com.qayd.android.core.model.DomainRules.SUPPORTED_BROWSERS.size} حزمة مدعومة)",
+                    subtitle = "يسمح فقط بالمتصفحات الخاضعة لمراقبة قَيد (${DomainRules.SUPPORTED_BROWSERS.size} متصفحاً مدعوماً)",
                     checked = cfg.blockUnsupportedBrowsers,
-                    onCheckedChange = { onToggle("blockUnsupportedBrowsers", it, "منع المتصفحات غير المدعومة") }
+                    onCheckedChange = { onToggle("blockUnsupportedBrowsers", it, "منع المتصفحات غير المدعومة") },
+                    pendingContent = pendingSlot("blockUnsupportedBrowsers")
                 )
                 DividerSoft()
                 QaydToggleRow(
                     title = "حظر التطبيقات المثبّتة حديثاً",
                     subtitle = "يعتمد تطبيقاتك الحالية تلقائياً ويحظر أي تطبيق جديد فور تثبيته",
                     checked = cfg.blockNewApps,
-                    onCheckedChange = { onToggle("blockNewApps", it, "حظر التطبيقات الجديدة") }
+                    onCheckedChange = { onToggle("blockNewApps", it, "حظر التطبيقات الجديدة") },
+                    pendingContent = pendingSlot("blockNewApps")
                 )
                 if (health.deviceOwnerActive) {
                     DividerSoft()
@@ -276,14 +306,16 @@ fun HomeScreen(
                         title = "منع حذف التطبيقات الأخرى (Device Owner)",
                         subtitle = "خيار صارم إضافي عند تفعيل وضع Device Owner",
                         checked = cfg.blockUninstallOtherAppsWhenDeviceOwner,
-                        onCheckedChange = { onToggle("blockUninstallOtherAppsWhenDeviceOwner", it, "منع حذف التطبيقات") }
+                        onCheckedChange = { onToggle("blockUninstallOtherAppsWhenDeviceOwner", it, "منع حذف التطبيقات") },
+                        pendingContent = pendingSlot("blockUninstallOtherAppsWhenDeviceOwner")
                     )
                     DividerSoft()
                     QaydToggleRow(
                         title = "قفل تصحيح USB / ADB (Device Owner)",
                         subtitle = "تحذير: لا تفعّله إلا بعد ربط شريك الأمان والتحقق منه",
                         checked = cfg.blockAdbWhenDeviceOwner,
-                        onCheckedChange = { onToggle("blockAdbWhenDeviceOwner", it, "قفل تصحيح ADB") }
+                        onCheckedChange = { onToggle("blockAdbWhenDeviceOwner", it, "قفل تصحيح ADB") },
+                        pendingContent = pendingSlot("blockAdbWhenDeviceOwner")
                     )
                 }
                 DividerSoft()
@@ -317,7 +349,7 @@ fun HomeScreen(
         }
 
         // SECTION 3: Customize Block Screen
-        item {
+        item(key = "home_quote") {
             LiquidGlassCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     LiquidIconBadge(Icons.Rounded.Edit, p.accentViolet)
@@ -328,15 +360,14 @@ fun HomeScreen(
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                OutlinedTextField(
+                QaydTextField(
                     value = quoteDraft,
                     onValueChange = { quoteDraft = it },
-                    label = { Text("العبارة التحفيزية") },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = qaydTextFieldColors()
+                    label = "العبارة التحفيزية",
+                    singleLine = false,
+                    maxLines = 3
                 )
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -351,8 +382,8 @@ fun HomeScreen(
                                     .clip(CircleShape)
                                     .background(if (sel) p.accentSky else p.chipBg)
                                     .border(1.dp, if (sel) Color.Transparent else p.glassBorder, CircleShape)
-                                    .clickable { onSetCountdown(s) }
-                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    .liquidClickable(pressedScale = 0.92f) { onSetCountdown(s) }
+                                    .padding(horizontal = 11.dp, vertical = 5.dp)
                             ) {
                                 Text("${s}ث", color = if (sel) Color.White else p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                             }
@@ -363,25 +394,29 @@ fun HomeScreen(
                 Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = Alignment.Bottom,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedTextField(
+                    QaydTextField(
                         value = redirectDraft,
                         onValueChange = { redirectDraft = it },
-                        label = { Text("رابط توجيه اختياري عند الإغلاق") },
-                        placeholder = { Text("https://...") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = qaydTextFieldColors()
+                        label = "رابط توجيه آمن اختياري",
+                        placeholder = "https://...",
+                        forceLtr = true,
+                        modifier = Modifier.weight(1f)
                     )
-                    PillButton("حفظ", onClick = { onSaveRedirect(redirectDraft) }, tone = PillTone.SOFT, compact = true)
+                    PillButton(
+                        "حفظ",
+                        onClick = { onSaveRedirect(redirectDraft) },
+                        tone = PillTone.SOFT,
+                        compact = true,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
                 }
             }
         }
 
-        item { Spacer(Modifier.height(12.dp)) }
+        item(key = "home_spacer") { Spacer(Modifier.height(12.dp)) }
     }
 }
 
@@ -394,8 +429,8 @@ private fun PermPill(label: String, granted: Boolean, onClick: () -> Unit) {
             .clip(CircleShape)
             .background(color.copy(alpha = 0.14f))
             .border(1.dp, color.copy(alpha = 0.35f), CircleShape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .liquidClickable(pressedScale = 0.93f, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
@@ -414,15 +449,3 @@ fun DividerSoft() {
     val p = LocalQaydPalette.current
     HorizontalDivider(color = p.glassBorderSoft, thickness = 0.8.dp)
 }
-
-@Composable
-fun qaydTextFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedTextColor = LocalQaydPalette.current.textPrimary,
-    unfocusedTextColor = LocalQaydPalette.current.textPrimary,
-    focusedContainerColor = LocalQaydPalette.current.inputBg,
-    unfocusedContainerColor = LocalQaydPalette.current.inputBg,
-    focusedBorderColor = LocalQaydPalette.current.accentSky,
-    unfocusedBorderColor = LocalQaydPalette.current.glassBorder,
-    focusedLabelColor = LocalQaydPalette.current.accentSky,
-    unfocusedLabelColor = LocalQaydPalette.current.textMuted
-)

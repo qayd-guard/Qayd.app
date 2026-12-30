@@ -6,7 +6,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -57,7 +56,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.invisibleToUser
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -68,9 +70,14 @@ import com.qayd.android.ui.QaydViewModel
 import com.qayd.android.ui.components.AuroraBackdrop
 import com.qayd.android.ui.components.FloatingNavCapsule
 import com.qayd.android.ui.components.NavTabItem
+import com.qayd.android.ui.components.liquidClickable
+import com.qayd.android.ui.components.qaydSheetEnter
+import com.qayd.android.ui.components.qaydSheetExit
+import com.qayd.android.ui.components.qaydTabTransition
 import com.qayd.android.ui.theme.LocalQaydPalette
 import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun QaydAppRoot(
     vm: QaydViewModel,
@@ -85,11 +92,11 @@ fun QaydAppRoot(
     val cfg by vm.config.collectAsState()
     val health by vm.health.collectAsState()
     val pending by vm.pending.collectAsState()
-    val logs by vm.logs.collectAsState()
     val apps by vm.installedApps.collectAsState()
     val toast by vm.toast.collectAsState()
     val busy by vm.busy.collectAsState()
     val overview by vm.partnerOverview.collectAsState()
+    val authUiState by vm.authUiState.collectAsState()
     val updateStatus by vm.updateStatus.collectAsState()
     val showUpdateDialog by vm.showUpdateDialog.collectAsState()
 
@@ -107,12 +114,17 @@ fun QaydAppRoot(
 
     val isPartnerOnly = cfg.appRole == AppRole.PARTNER_ONLY
     var selectedTab by remember(isPartnerOnly) { mutableStateOf(if (isPartnerOnly) "partner_hub" else "home") }
+    var previousTab by remember(isPartnerOnly) { mutableStateOf(selectedTab) }
+    var showPartnerAuthScreen by remember { mutableStateOf(false) }
     var showGuide by remember(cfg.appRole, cfg.onboardingCompleted) {
         mutableStateOf(!isPartnerOnly && !cfg.onboardingCompleted)
     }
 
+    val tabOrder = remember { listOf("home", "blocks", "focus", "partner", "partner_hub") }
+
     LaunchedEffect(openPartnerHubTrigger) {
         if (openPartnerHubTrigger > 0) {
+            previousTab = selectedTab
             selectedTab = "partner_hub"
             vm.refreshPartnerOverview()
         }
@@ -234,6 +246,7 @@ fun QaydAppRoot(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .then(if (showPartnerAuthScreen) Modifier.semantics { invisibleToUser() } else Modifier)
         ) {
             // Floating Glass Header
             Row(
@@ -324,17 +337,20 @@ fun QaydAppRoot(
             }
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                val forward = tabOrder.indexOf(selectedTab) >= tabOrder.indexOf(previousTab)
                 AnimatedContent(
                     targetState = selectedTab,
-                    transitionSpec = { fadeIn() togetherWith fadeOut() },
+                    transitionSpec = { qaydTabTransition(forward = forward) },
                     label = "tab_content"
                 ) { tab ->
                     when (tab) {
                         "home" -> HomeScreen(
                             cfg = cfg,
                             health = health,
+                            pending = pending,
                             busy = busy,
                             onToggle = { field, value, label -> vm.setBoolToggle(field, value, label) },
+                            onCancelChallenge = vm::cancelChallenge,
                             onUpdateBlocklist = vm::updateAdultBlocklist,
                             onSaveQuote = vm::updateMotivationalMessage,
                             onSetShowBlockScreen = vm::setShowBlockScreen,
@@ -349,6 +365,7 @@ fun QaydAppRoot(
                         "blocks" -> BlocksScreen(
                             cfg = cfg,
                             apps = apps,
+                            pending = pending,
                             onSaveKeywordRule = vm::addOrUpdateKeywordRule,
                             onToggleKeywordRule = vm::requestToggleKeywordRule,
                             onDeleteKeywordRule = vm::requestDeleteKeywordRule,
@@ -361,11 +378,13 @@ fun QaydAppRoot(
                             onAddDomainEx = vm::requestAddDomainException,
                             onRemoveDomainEx = vm::requestRemoveDomainException,
                             onAddAppEx = vm::requestAddAppException,
-                            onRemoveAppEx = vm::requestRemoveAppException
+                            onRemoveAppEx = vm::requestRemoveAppException,
+                            onCancelChallenge = vm::cancelChallenge
                         )
                         "focus" -> FocusScreen(
                             cfg = cfg,
                             apps = apps,
+                            pending = pending,
                             onToggleForce = { enable ->
                                 if (enable) vm.enableDeepFocusNow()
                                 else vm.setBoolToggle("focusModeForceEnabled", false, "إيقاف التركيز العميق")
@@ -375,6 +394,7 @@ fun QaydAppRoot(
                             onEnableSchedule = vm::enableFocusSchedule,
                             onDisableSchedule = vm::requestDisableFocusSchedule,
                             onDeleteSchedule = vm::requestDeleteFocusSchedule,
+                            onCancelChallenge = vm::cancelChallenge,
                             newId = vm::newScheduleId
                         )
                         "partner_hub" -> PartnerHubScreen(
@@ -399,16 +419,21 @@ fun QaydAppRoot(
                             cfg = cfg,
                             health = health,
                             pending = pending,
-                            logs = logs,
                             busy = busy,
-                            onLogin = vm::loginAccount,
-                            onSignUp = vm::signUpAccount,
+                            onOpenAuthScreen = {
+                                vm.resetPartnerAuthUiState()
+                                showPartnerAuthScreen = true
+                            },
                             onSendPartnerInvite = vm::sendPartnerInviteFromThisPhone,
                             onCancelPartnerInvite = vm::cancelPartnerInviteFromThisPhone,
                             onSyncNow = vm::syncProtectedDeviceNow,
                             onRegenerateRecoveryCode = vm::regenerateRecoveryCodeToPartner,
                             onRequestUnlinkPartner = vm::requestUnlinkPartner,
-                            onOpenPartnerHub = { selectedTab = "partner_hub" },
+                            onRequestSwitchMode = vm::requestSwitchAccountabilityMode,
+                            onOpenPartnerHub = {
+                                previousTab = selectedTab
+                                selectedTab = "partner_hub"
+                            },
                             onSaveAndArmPin = vm::savePartnerPinAndArm,
                             onActivateAndArmDelay = vm::activateTimeDelayAndArm,
                             onToggleTamperAlert = { vm.setBoolToggle("notifyPartnerOnTamper", it, "تنبيه الشريك عند العبث") },
@@ -416,7 +441,6 @@ fun QaydAppRoot(
                             onCancelChallenge = vm::cancelChallenge,
                             onUseRecoveryCode = vm::useRecoveryCode,
                             onRequestUninstall = vm::requestUninstall,
-                            onClearLogs = vm::clearLogs,
                             onShowToast = vm::showToast
                         )
                     }
@@ -427,7 +451,10 @@ fun QaydAppRoot(
                 FloatingNavCapsule(
                     items = navItems,
                     selectedId = selectedTab,
-                    onSelect = { selectedTab = it }
+                    onSelect = {
+                        previousTab = selectedTab
+                        selectedTab = it
+                    }
                 )
             }
         }
@@ -479,6 +506,32 @@ fun QaydAppRoot(
                 onDismiss = vm::dismissUpdateDialog
             )
         }
+
+        // Separate full-screen account sign-in, sign-up & confirmation modal sheet
+        AnimatedVisibility(
+            visible = showPartnerAuthScreen,
+            enter = qaydSheetEnter(),
+            exit = qaydSheetExit(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            PartnerAccountAuthScreen(
+                authState = authUiState,
+                busy = busy,
+                initialEmail = cfg.accountability.ownerAccountEmail,
+                onLogin = vm::loginAccount,
+                onSignUp = vm::signUpAccount,
+                onResetPassword = vm::resetAccountPassword,
+                onResetState = vm::resetPartnerAuthUiState,
+                onCancel = {
+                    vm.resetPartnerAuthUiState()
+                    showPartnerAuthScreen = false
+                },
+                onCompleted = {
+                    vm.resetPartnerAuthUiState()
+                    showPartnerAuthScreen = false
+                }
+            )
+        }
     }
 }
 
@@ -498,7 +551,7 @@ private fun UpdateGlassBtn(
                 color = if (status.updateAvailable && status.verified) p.accentEmerald.copy(alpha = 0.7f) else p.glassBorder,
                 shape = CircleShape
             )
-            .clickable(enabled = !status.checking, onClick = onClick),
+            .liquidClickable(enabled = !status.checking, pressedScale = 0.90f, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         if (status.checking) {
@@ -680,7 +733,7 @@ private fun CircleGlassBtn(
             .clip(CircleShape)
             .background(p.chipBg)
             .border(1.dp, p.glassBorder, CircleShape)
-            .clickable(onClick = onClick),
+            .liquidClickable(pressedScale = 0.90f, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Icon(icon, contentDescription = contentDescription, tint = p.textPrimary, modifier = Modifier.size(18.dp))

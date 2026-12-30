@@ -35,6 +35,8 @@ import com.qayd.android.core.security.KeystoreCrypto
 import com.qayd.android.core.security.UpdateStatus
 import com.qayd.android.service.QaydAccessibilityService
 import java.io.File
+import java.text.Collator
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,6 +48,109 @@ import org.json.JSONObject
 import java.util.UUID
 
 data class InstalledAppItem(val packageName: String, val label: String)
+
+sealed class PartnerAuthUiState {
+    data object Idle : PartnerAuthUiState()
+    data object Working : PartnerAuthUiState()
+    data class Error(val message: String) : PartnerAuthUiState()
+    data class EmailConfirmationRequired(val email: String) : PartnerAuthUiState()
+    data class PasswordResetSent(val email: String) : PartnerAuthUiState()
+    data class Verified(val email: String, val deviceRegistered: Boolean) : PartnerAuthUiState()
+}
+
+/**
+ * Helper to match pending challenges against specific UI controls for inline "X" cancellation badges.
+ */
+object PendingMatcher {
+    fun findForFlag(pending: List<PendingChallenge>, field: String): PendingChallenge? =
+        pending.firstOrNull { ch ->
+            ch.action == "DISABLE_FLAG" &&
+                runCatching { JSONObject(ch.targetJson).optString("field") == field }.getOrDefault(false)
+        }
+
+    fun findForRule(pending: List<PendingChallenge>, ruleId: String): PendingChallenge? =
+        pending.firstOrNull { ch ->
+            ch.action in setOf("DISABLE_RULE", "DELETE_RULE", "UPDATE_RULE") &&
+                runCatching { JSONObject(ch.targetJson).optString("id") == ruleId }.getOrDefault(false)
+        }
+
+    fun findForDomain(pending: List<PendingChallenge>, domain: String): PendingChallenge? =
+        pending.firstOrNull { ch ->
+            ch.action == "REMOVE_DOMAIN" &&
+                runCatching { JSONObject(ch.targetJson).optString("value") == domain }.getOrDefault(false)
+        }
+
+    fun findForApp(pending: List<PendingChallenge>, pkg: String): PendingChallenge? =
+        pending.firstOrNull { ch ->
+            ch.action == "REMOVE_APP" &&
+                runCatching { JSONObject(ch.targetJson).optString("value") == pkg }.getOrDefault(false)
+        }
+
+    fun findForBrowser(pending: List<PendingChallenge>, pkg: String): PendingChallenge? =
+        pending.firstOrNull { ch ->
+            ch.action == "REMOVE_BROWSER" &&
+                runCatching { JSONObject(ch.targetJson).optString("value") == pkg }.getOrDefault(false)
+        }
+
+    fun findForSchedule(pending: List<PendingChallenge>, scheduleId: String): PendingChallenge? =
+        pending.firstOrNull { ch ->
+            ch.action in setOf("DISABLE_SCHEDULE", "DELETE_SCHEDULE") &&
+                runCatching { JSONObject(ch.targetJson).optString("id") == scheduleId }.getOrDefault(false)
+        }
+
+    fun findForAction(pending: List<PendingChallenge>, action: String): PendingChallenge? =
+        pending.firstOrNull { it.action == action }
+
+    fun findForModeSwitch(pending: List<PendingChallenge>, targetMode: AccountabilityMode): PendingChallenge? =
+        pending.firstOrNull { ch ->
+            ch.action == "SWITCH_ACCOUNTABILITY_MODE" &&
+                runCatching { JSONObject(ch.targetJson).optString("targetMode") == targetMode.wireName }.getOrDefault(false)
+        }
+
+    fun badgeLabel(ch: PendingChallenge): String = when (ch.action) {
+        "DISABLE_FLAG" -> "طلب إيقاف معلّق"
+        "DISABLE_RULE" -> "طلب إيقاف معلّق"
+        "DELETE_RULE" -> "طلب حذف معلّق"
+        "UPDATE_RULE" -> "طلب تعديل معلّق"
+        "REMOVE_DOMAIN", "REMOVE_APP", "REMOVE_BROWSER" -> "طلب حذف معلّق"
+        "DISABLE_SCHEDULE" -> "طلب إيقاف معلّق"
+        "DELETE_SCHEDULE" -> "طلب حذف معلّق"
+        "SWITCH_ACCOUNTABILITY_MODE" -> "طلب تحويل معلّق"
+        "UNLINK_PARTNER" -> "طلب فك ارتباط معلّق"
+        "UNINSTALL" -> "طلب إزالة معلّق"
+        else -> "طلب معلّق"
+    }
+}
+
+/**
+ * Sorts apps with Arabic-named apps FIRST (natural Arabic collation),
+ * then English/Latin and other scripts alphabetically.
+ */
+object ArabicFirstAppSorter {
+    private val arabicCollator: Collator = Collator.getInstance(Locale("ar")).apply {
+        strength = Collator.PRIMARY
+    }
+
+    private fun isArabicStart(label: String): Boolean {
+        val firstLetter = label.trim().firstOrNull { it.isLetter() } ?: return false
+        return firstLetter in '\u0600'..'\u06FF' ||
+            firstLetter in '\u0750'..'\u077F' ||
+            firstLetter in '\u08A0'..'\u08FF' ||
+            firstLetter in '\uFB50'..'\uFDFF' ||
+            firstLetter in '\uFE70'..'\uFEFF'
+    }
+
+    val comparator: Comparator<InstalledAppItem> = Comparator { a, b ->
+        val aAr = isArabicStart(a.label)
+        val bAr = isArabicStart(b.label)
+        when {
+            aAr && !bAr -> -1
+            !aAr && bAr -> 1
+            aAr && bAr -> arabicCollator.compare(a.label.trim(), b.label.trim())
+            else -> a.label.trim().lowercase(Locale.ROOT).compareTo(b.label.trim().lowercase(Locale.ROOT))
+        }
+    }
+}
 
 data class HealthState(
     val accessibilityEnabled: Boolean = false,
@@ -89,6 +194,11 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _showUpdateDialog = MutableStateFlow(false)
     val showUpdateDialog: StateFlow<Boolean> = _showUpdateDialog.asStateFlow()
+
+    private val _authUiState = MutableStateFlow<PartnerAuthUiState>(PartnerAuthUiState.Idle)
+    val authUiState: StateFlow<PartnerAuthUiState> = _authUiState.asStateFlow()
+
+    private val inFlightChallengeKeys = HashSet<String>()
 
     init {
         refreshHealth()
@@ -231,7 +341,7 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
             val settingsItem = InstalledAppItem("com.android.settings", "الإعدادات (Settings)")
             val items = (launcherApps + settingsItem)
                 .distinctBy { it.packageName }
-                .sortedBy { it.label.lowercase() }
+                .sortedWith(ArabicFirstAppSorter.comparator)
             _installedApps.value = items
         }
     }
@@ -593,12 +703,49 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun requestPartnerAction(action: String, detail: String, targetJson: String = "") {
+        val normTarget = targetJson.ifBlank { "{}" }
+        val key = "$action|$normTarget"
+        if (accountability.findExistingPending(action, normTarget) != null) {
+            showToast("يوجد طلب معلّق بالفعل لهذا الإجراء — يمكنك إلغاؤه من علامة X بجانبه أو من الطلبات المعلّقة.")
+            return
+        }
+        synchronized(inFlightChallengeKeys) {
+            if (!inFlightChallengeKeys.add(key)) return
+        }
         viewModelScope.launch {
             _busy.value = true
-            val res = accountability.createChallenge(action, detail, targetJson)
-            _busy.value = false
-            showToast(res.message)
+            try {
+                val res = accountability.createChallenge(action, detail, normTarget)
+                showToast(res.message)
+            } finally {
+                synchronized(inFlightChallengeKeys) { inFlightChallengeKeys.remove(key) }
+                _busy.value = false
+            }
         }
+    }
+
+    fun requestSwitchAccountabilityMode(targetMode: AccountabilityMode) {
+        val acc = store.get().accountability
+        if (!accountability.isLockArmed()) {
+            store.updateConfig { c -> c.copy(accountability = c.accountability.copy(mode = targetMode)) }
+            return
+        }
+        if (acc.mode == targetMode) return
+        val targetLabel = when (targetMode) {
+            AccountabilityMode.MOBILE_APP -> "تطبيق قَيد"
+            AccountabilityMode.PARTNER_PIN -> "رمز شريك الأمان"
+            AccountabilityMode.TIME_DELAY -> "مؤقت التهدئة"
+        }
+        val currentLabel = when (acc.mode) {
+            AccountabilityMode.MOBILE_APP -> "تطبيق قَيد"
+            AccountabilityMode.PARTNER_PIN -> "رمز الشريك الحالي"
+            AccountabilityMode.TIME_DELAY -> "مؤقت التهدئة الحالي"
+        }
+        requestPartnerAction(
+            action = "SWITCH_ACCOUNTABILITY_MODE",
+            detail = "تحويل طريقة شريك الأمان إلى ($targetLabel) عبر $currentLabel",
+            targetJson = JSONObject().put("targetMode", targetMode.wireName).toString()
+        )
     }
 
     fun verifyChallenge(requestId: String, code: String) {
@@ -776,6 +923,40 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 showToast("تم فك ارتباط شريك الأمان بنجاح.")
             }
+            "SWITCH_ACCOUNTABILITY_MODE" -> {
+                val targetMode = AccountabilityMode.fromWire(obj.optString("targetMode"))
+                val prevMode = store.get().accountability.mode
+                if (prevMode == AccountabilityMode.MOBILE_APP) {
+                    viewModelScope.launch(Dispatchers.IO) { cloud.unlinkProtectedDevice() }
+                }
+                store.updateConfig { c ->
+                    c.copy(
+                        accountability = c.accountability.copy(
+                            mode = targetMode,
+                            isArmed = false,
+                            partnerLinkId = "",
+                            partnerLinkStatus = "none",
+                            partnerAccountEmail = "",
+                            partnerName = if (targetMode == AccountabilityMode.MOBILE_APP) "" else c.accountability.partnerName,
+                            partnerSignPubKeyHex = "",
+                            partnerKeyId = "",
+                            partnerPinSaltHex = "",
+                            partnerPinHashHex = "",
+                            recoveryCodeSaltHex = "",
+                            recoveryCodeHashHex = "",
+                            failedVerifyAttempts = 0,
+                            verifyLockoutUntilEpochSec = 0L
+                        )
+                    )
+                }
+                store.savePending(emptyList())
+                val targetLabel = when (targetMode) {
+                    AccountabilityMode.MOBILE_APP -> "تطبيق قَيد"
+                    AccountabilityMode.PARTNER_PIN -> "رمز شريك الأمان"
+                    AccountabilityMode.TIME_DELAY -> "مؤقت التهدئة"
+                }
+                showToast("تمت الموافقة وفك القفل مؤقتاً — يمكنك الآن إعداد وتفعيل ($targetLabel).")
+            }
             "UNINSTALL" -> {
                 store.updateConfig {
                     it.copy(
@@ -796,72 +977,112 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---------- Accountability Mode: Mobile App + Cloud Partner Hub ----------
 
+    fun resetPartnerAuthUiState() {
+        _authUiState.value = PartnerAuthUiState.Idle
+    }
+
     fun loginAccount(email: String, password: String) {
         val cleanEmail = email.trim().lowercase()
         if (!cleanEmail.contains('@') || password.length < 6) {
-            showToast("أدخل بريداً صحيحاً وكلمة مرور من 6 خانات على الأقل.")
+            val msg = "أدخل بريداً صحيحاً وكلمة مرور من 6 خانات على الأقل."
+            _authUiState.value = PartnerAuthUiState.Error(msg)
+            showToast(msg)
             return
         }
         viewModelScope.launch {
             _busy.value = true
+            _authUiState.value = PartnerAuthUiState.Working
             val res = SupabaseClient.signIn(cleanEmail, password)
             if (!res.ok) {
                 _busy.value = false
+                _authUiState.value = PartnerAuthUiState.Error(res.error)
                 showToast(res.error)
                 return@launch
             }
             cloud.saveSessionAndSyncPartnerKey(res)
+            var devRegistered = true
             if (store.get().appRole != AppRole.PARTNER_ONLY) {
-                cloud.registerThisAndroidAsProtectedDevice(com.qayd.android.BuildConfig.VERSION_NAME)
+                val (okDev, errDev) = cloud.registerThisAndroidAsProtectedDevice(com.qayd.android.BuildConfig.VERSION_NAME)
+                devRegistered = okDev
+                if (!okDev && errDev.isNotBlank()) {
+                    _busy.value = false
+                    _authUiState.value = PartnerAuthUiState.Error("تم تسجيل الدخول ولكن تعذّر تسجيل الجهاز: $errDev")
+                    showToast(errDev)
+                    return@launch
+                }
             }
             _busy.value = false
+            _authUiState.value = PartnerAuthUiState.Verified(res.email.ifBlank { cleanEmail }, devRegistered)
             refreshHealth()
             refreshPartnerOverview()
-            showToast("تم تسجيل الدخول بنجاح ✓")
+            showToast("تم تسجيل الدخول وتأكيد الحساب بنجاح ✓")
         }
     }
 
     fun signUpAccount(email: String, password: String) {
         val cleanEmail = email.trim().lowercase()
         if (!cleanEmail.contains('@') || password.length < 6) {
-            showToast("أدخل بريداً صحيحاً وكلمة مرور من 6 خانات على الأقل.")
+            val msg = "أدخل بريداً صحيحاً وكلمة مرور من 6 خانات على الأقل."
+            _authUiState.value = PartnerAuthUiState.Error(msg)
+            showToast(msg)
             return
         }
         viewModelScope.launch {
             _busy.value = true
+            _authUiState.value = PartnerAuthUiState.Working
             val res = SupabaseClient.signUp(cleanEmail, password)
             if (!res.ok) {
                 _busy.value = false
+                _authUiState.value = PartnerAuthUiState.Error(res.error)
                 showToast(res.error)
                 return@launch
             }
             if (res.emailConfirmationRequired) {
                 _busy.value = false
+                _authUiState.value = PartnerAuthUiState.EmailConfirmationRequired(cleanEmail)
                 showToast("تم إنشاء الحساب — أكّد بريدك الإلكتروني من الرسالة الواردة ثم سجّل الدخول.")
                 return@launch
             }
             cloud.saveSessionAndSyncPartnerKey(res)
+            var devRegistered = true
             if (store.get().appRole != AppRole.PARTNER_ONLY) {
-                cloud.registerThisAndroidAsProtectedDevice(com.qayd.android.BuildConfig.VERSION_NAME)
+                val (okDev, errDev) = cloud.registerThisAndroidAsProtectedDevice(com.qayd.android.BuildConfig.VERSION_NAME)
+                devRegistered = okDev
+                if (!okDev && errDev.isNotBlank()) {
+                    _busy.value = false
+                    _authUiState.value = PartnerAuthUiState.Error("تم إنشاء الحساب ولكن تعذّر تسجيل الجهاز: $errDev")
+                    showToast(errDev)
+                    return@launch
+                }
             }
             _busy.value = false
+            _authUiState.value = PartnerAuthUiState.Verified(res.email.ifBlank { cleanEmail }, devRegistered)
             refreshHealth()
             refreshPartnerOverview()
-            showToast("تم إنشاء الحساب وتسجيل الدخول ✓")
+            showToast("تم إنشاء الحساب وتأكيده بنجاح ✓")
         }
     }
 
     fun resetAccountPassword(email: String) {
         val cleanEmail = email.trim().lowercase()
         if (!cleanEmail.contains('@')) {
-            showToast("أدخل بريدك الإلكتروني أولاً.")
+            val msg = "أدخل بريدك الإلكتروني أولاً."
+            _authUiState.value = PartnerAuthUiState.Error(msg)
+            showToast(msg)
             return
         }
         viewModelScope.launch {
             _busy.value = true
+            _authUiState.value = PartnerAuthUiState.Working
             val r = SupabaseClient.resetPassword(cleanEmail)
             _busy.value = false
-            showToast(if (r.ok) "أرسلنا رابط إعادة تعيين كلمة المرور إلى بريدك." else r.error)
+            if (r.ok) {
+                _authUiState.value = PartnerAuthUiState.PasswordResetSent(cleanEmail)
+                showToast("أرسلنا رابط إعادة تعيين كلمة المرور إلى بريدك.")
+            } else {
+                _authUiState.value = PartnerAuthUiState.Error(r.error)
+                showToast(r.error)
+            }
         }
     }
 
@@ -1107,7 +1328,11 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
 
     fun savePartnerPinAndArm(name: String, pin: String) {
         if (accountability.isLockArmed()) {
-            showToast("القفل مفعّل بالفعل — اطلب موافقة الشريك للتعديل.")
+            if (store.get().accountability.mode != AccountabilityMode.PARTNER_PIN) {
+                requestSwitchAccountabilityMode(AccountabilityMode.PARTNER_PIN)
+            } else {
+                showToast("القفل مفعّل بالفعل — اطلب موافقة الشريك للتعديل.")
+            }
             return
         }
         if (pin.length < 6) {
@@ -1138,7 +1363,7 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (accountability.isLockArmed() && store.get().accountability.mode != AccountabilityMode.TIME_DELAY) {
-            showToast("القفل مفعّل بطريقة أخرى بالفعل.")
+            requestSwitchAccountabilityMode(AccountabilityMode.TIME_DELAY)
             return
         }
         store.updateConfig {

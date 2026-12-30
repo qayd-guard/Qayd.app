@@ -12,6 +12,7 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.OvershootInterpolator
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -19,31 +20,30 @@ import com.qayd.android.R
 
 /**
  * Instant, 100%-opaque, touch-swallowing TYPE_ACCESSIBILITY_OVERLAY block screen.
- * Fixes v1.0.0 delay & click-through issues:
- * - Synchronous display on main thread (ZERO Handler.post queue delay!).
- * - windowAnimations = 0 (ZERO fade-in lag — renders on the very next frame ~16ms!).
- * - Removes FLAG_NOT_FOCUSABLE & FLAG_NOT_TOUCHABLE while visible so taps/clicks
- *   CANNOT pass through to Uninstall / Force Stop / OK buttons behind it!
- * - Resizes to 0x0 + non-touchable when hidden.
+ * - Synchronous display on frame 0 with windowAnimations = 0 (zero lag on anti-uninstall!).
+ * - Subtle Apple-like spring animation ONLY on the inner card content while the opaque
+ *   backdrop already swallows all touches beneath it.
+ * - Calls onDismiss AFTER hiding the overlay and releasing window focus so browser BACK
+ *   navigation reaches the underlying app reliably instead of being swallowed.
  */
 class QaydBlockOverlay(
     private val context: Context,
-    private val onDismiss: (goHome: Boolean, redirectUrl: String?) -> Unit
+    private val onDismiss: () -> Unit
 ) {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private var rootView: LinearLayout? = null
+    private var cardView: LinearLayout? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var badgeView: TextView? = null
     private var quoteView: TextView? = null
     private var detailView: TextView? = null
     private var closeBtn: TextView? = null
     private var timer: CountDownTimer? = null
+    private var currentButtonLabel: String = "العودة"
 
     @Volatile
     private var isVisible = false
-    private var currentGoHome = false
-    private var currentRedirectUrl: String? = null
 
     private fun runImmediateOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -69,6 +69,7 @@ class QaydBlockOverlay(
             isClickable = true
             isFocusable = true
             isFocusableInTouchMode = true
+            alpha = 1f
             setPadding(dp(28), dp(40), dp(28), dp(40))
             // 100% opaque midnight backdrop so nothing behind is visible or tappable
             background = GradientDrawable(
@@ -87,11 +88,12 @@ class QaydBlockOverlay(
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(28), dp(32), dp(28), dp(28))
             background = GradientDrawable().apply {
-                cornerRadius = dp(28).toFloat()
+                cornerRadius = dp(30).toFloat()
                 setColor(Color.parseColor("#2AFFFFFF"))
                 setStroke(dp(1), Color.parseColor("#55FFFFFF"))
             }
         }
+        cardView = card
 
         val logo = ImageView(context).apply {
             setImageResource(R.drawable.qayd_app_icon)
@@ -146,12 +148,12 @@ class QaydBlockOverlay(
         detailView = detail
 
         val btn = TextView(context).apply {
-            text = "إغلاق"
+            text = currentButtonLabel
             setTextColor(Color.WHITE)
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(dp(36), dp(12), dp(36), dp(12))
+            setPadding(dp(40), dp(13), dp(40), dp(13))
             background = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(Color.parseColor("#0EA5E9"), Color.parseColor("#10B981"))
@@ -161,8 +163,9 @@ class QaydBlockOverlay(
             isEnabled = false
             alpha = 0.65f
             setOnClickListener {
+                // Capture callback & hide synchronously FIRST so underlying window regains focus
                 hide()
-                onDismiss(currentGoHome, currentRedirectUrl)
+                onDismiss()
             }
         }
         closeBtn = btn
@@ -210,17 +213,14 @@ class QaydBlockOverlay(
         reasonDetail: String,
         motivationalQuote: String,
         countdownSeconds: Int,
-        goHomeOnDismiss: Boolean,
-        redirectUrl: String?
+        buttonLabel: String = "العودة"
     ) {
         runImmediateOnMain {
             if (rootView == null) attachInternal()
             val view = rootView ?: return@runImmediateOnMain
             val lp = layoutParams ?: return@runImmediateOnMain
 
-            currentGoHome = goHomeOnDismiss
-            currentRedirectUrl = redirectUrl?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-
+            currentButtonLabel = buttonLabel.ifBlank { "العودة" }
             badgeView?.text = "حظر قَيد • $category"
             quoteView?.text = motivationalQuote.ifBlank {
                 "غضّ البصر راحة للقلب وصفاء للذهن — أنت أقوى من هذه اللحظة."
@@ -230,7 +230,7 @@ class QaydBlockOverlay(
             val sec = countdownSeconds.coerceIn(0, 10)
             timer?.cancel()
             if (sec <= 0) {
-                closeBtn?.text = "إغلاق"
+                closeBtn?.text = currentButtonLabel
                 closeBtn?.isEnabled = true
                 closeBtn?.alpha = 1f
             } else {
@@ -244,7 +244,7 @@ class QaydBlockOverlay(
                     }
 
                     override fun onFinish() {
-                        closeBtn?.text = "إغلاق"
+                        closeBtn?.text = currentButtonLabel
                         closeBtn?.isEnabled = true
                         closeBtn?.alpha = 1f
                     }
@@ -261,6 +261,23 @@ class QaydBlockOverlay(
                 runCatching { wm.updateViewLayout(view, lp) }
                 view.requestFocus()
                 view.invalidate()
+
+                // Inner card pops smoothly with Apple-like overshoot while opaque backdrop already blocks taps!
+                cardView?.let { c ->
+                    c.animate().cancel()
+                    c.scaleX = 0.92f
+                    c.scaleY = 0.92f
+                    c.translationY = 24f
+                    c.alpha = 0.92f
+                    c.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .translationY(0f)
+                        .alpha(1f)
+                        .setDuration(260L)
+                        .setInterpolator(OvershootInterpolator(1.05f))
+                        .start()
+                }
             }
         }
     }
@@ -269,6 +286,7 @@ class QaydBlockOverlay(
         runImmediateOnMain {
             timer?.cancel()
             timer = null
+            cardView?.animate()?.cancel()
             isVisible = false
             val view = rootView ?: return@runImmediateOnMain
             val lp = layoutParams ?: return@runImmediateOnMain
@@ -286,11 +304,13 @@ class QaydBlockOverlay(
         runImmediateOnMain {
             timer?.cancel()
             timer = null
+            cardView?.animate()?.cancel()
             isVisible = false
             rootView?.let { v ->
                 runCatching { wm.removeViewImmediate(v) }
             }
             rootView = null
+            cardView = null
             layoutParams = null
         }
     }

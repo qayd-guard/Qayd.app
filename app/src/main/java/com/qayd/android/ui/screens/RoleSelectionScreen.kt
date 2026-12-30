@@ -1,7 +1,6 @@
 package com.qayd.android.ui.screens
 
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +33,7 @@ import com.qayd.android.core.model.AppRole
 import com.qayd.android.ui.components.AuroraBackdrop
 import com.qayd.android.ui.components.LiquidGlassCard
 import com.qayd.android.ui.components.LiquidIconBadge
+import com.qayd.android.ui.components.liquidClickable
 import com.qayd.android.ui.theme.LocalQaydPalette
 
 @Composable
@@ -77,7 +77,7 @@ fun RoleSelectionScreen(
 
             LiquidGlassCard(
                 strong = true,
-                modifier = Modifier.clickable { onSelectRole(AppRole.PROTECTED_ONLY) }
+                modifier = Modifier.liquidClickable(pressedScale = 0.965f) { onSelectRole(AppRole.PROTECTED_ONLY) }
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     LiquidIconBadge(Icons.Rounded.Shield, p.accentEmerald, size = 48.dp)
@@ -104,7 +104,7 @@ fun RoleSelectionScreen(
 
             LiquidGlassCard(
                 strong = true,
-                modifier = Modifier.clickable { onSelectRole(AppRole.PARTNER_ONLY) }
+                modifier = Modifier.liquidClickable(pressedScale = 0.965f) { onSelectRole(AppRole.PARTNER_ONLY) }
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     LiquidIconBadge(Icons.Rounded.Groups, p.accentSky, size = 48.dp)

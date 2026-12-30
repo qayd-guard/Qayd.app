@@ -463,6 +463,12 @@ data class QaydConfig(
             } else {
                 AppRole.UNSET
             }
+            val rawAllowedBrowsers = obj.strList("allowedBrowsers", DomainRules.DEFAULT_ALLOWED_BROWSER_PACKAGES)
+            // Purge removed/unlisted browsers (such as Yandex) automatically while preserving user selections
+            val sanitizedAllowedBrowsers = rawAllowedBrowsers
+                .filter { it in DomainRules.SUPPORTED_BROWSER_MAP }
+                .distinct()
+                .ifEmpty { DomainRules.DEFAULT_ALLOWED_BROWSER_PACKAGES }
             return QaydConfig(
                 protectionEnabled = obj.optBoolean("protectionEnabled", true),
                 strictTamperLock = obj.optBoolean("strictTamperLock", true),
@@ -502,7 +508,7 @@ data class QaydConfig(
                 appRole = parsedRole,
                 darkTheme = obj.optBoolean("darkTheme", false),
                 onboardingCompleted = onboardingDone,
-                allowedBrowsers = obj.strList("allowedBrowsers", DomainRules.DEFAULT_ALLOWED_BROWSER_PACKAGES),
+                allowedBrowsers = sanitizedAllowedBrowsers,
                 blockedDomains = obj.strList("blockedDomains"),
                 blockedApps = obj.strList("blockedApps"),
                 keywordRules = parsedRules,

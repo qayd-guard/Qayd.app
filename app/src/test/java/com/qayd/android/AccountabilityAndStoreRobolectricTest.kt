@@ -10,7 +10,11 @@ import com.qayd.android.core.model.KeywordScopeMode
 import com.qayd.android.core.model.QaydConfig
 import com.qayd.android.core.security.AccountabilityManager
 import com.qayd.android.core.security.ClockGuard
+import com.qayd.android.core.security.CryptoPrimitives
 import com.qayd.android.core.security.SecureConfigStore
+import com.qayd.android.ui.ArabicFirstAppSorter
+import com.qayd.android.ui.InstalledAppItem
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -124,5 +128,65 @@ class AccountabilityAndStoreRobolectricTest {
         val futureElapsed = ClockGuard.elapsedMs() + 3600_000L
         val pastWallEpoch = ClockGuard.nowEpochSec() - 10_000L // simulate user moving wall clock forward past readyAtEpochSec
         assertFalse(ClockGuard.isReady(ctx, boot, futureElapsed, pastWallEpoch))
+    }
+
+    @Test
+    fun configFromJsonPurgesRemovedBrowsersLikeYandex() {
+        val json = JSONObject().apply {
+            put("allowedBrowsers", JSONArray(listOf("com.android.chrome", "com.yandex.browser", "com.microsoft.emmx", "org.mozilla.firefox")))
+        }
+        val parsed = QaydConfig.fromJson(json)
+        assertEquals(listOf("com.android.chrome", "org.mozilla.firefox"), parsed.allowedBrowsers)
+    }
+
+    @Test
+    fun duplicatePendingChallengesAreRejected() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val store = SecureConfigStore(ctx, secretEncryptor = { "test_enc_$it" })
+        val mgr = AccountabilityManager(ctx, store)
+        val salt = CryptoPrimitives.toHex(CryptoPrimitives.randomBytes(16))
+        val hash = CryptoPrimitives.hashPinPbkdf2(salt, "123456")
+
+        store.updateConfig {
+            it.copy(
+                strictTamperLock = true,
+                accountability = AccountabilityConfig(
+                    mode = AccountabilityMode.PARTNER_PIN,
+                    isArmed = true,
+                    partnerPinSaltHex = salt,
+                    partnerPinHashHex = hash
+                )
+            )
+        }
+        store.savePending(emptyList())
+
+        val target = JSONObject().put("field", "blockTikTok").put("value", false).toString()
+        val first = mgr.createChallenge("DISABLE_FLAG", "تعطيل: حظر TikTok", target)
+        val second = mgr.createChallenge("DISABLE_FLAG", "تعطيل: حظر TikTok", target)
+        val third = mgr.createChallenge("DISABLE_FLAG", "تعطيل: حظر TikTok", target)
+
+        assertTrue(first.ok)
+        assertFalse(second.ok)
+        assertTrue(second.alreadyPending)
+        assertFalse(third.ok)
+        assertTrue(third.alreadyPending)
+        assertEquals(1, store.pending.value.size)
+        assertEquals(first.requestId, second.requestId)
+    }
+
+    @Test
+    fun arabicAppsSortBeforeEnglishApps() {
+        val apps = listOf(
+            InstalledAppItem("com.zhiliaoapp.musically", "TikTok"),
+            InstalledAppItem("com.android.chrome", "Chrome"),
+            InstalledAppItem("com.whatsapp", "واتساب"),
+            InstalledAppItem("com.android.settings", "الإعدادات"),
+            InstalledAppItem("com.alpha", "Alpha"),
+            InstalledAppItem("com.app.bravo", "تطبيق ب")
+        )
+        val sorted = apps.sortedWith(ArabicFirstAppSorter.comparator).map { it.label }
+        // First 3 MUST be Arabic, last 3 MUST be English (alphabetical)
+        assertTrue(sorted.take(3).all { it.first() in '\u0600'..'\u06FF' })
+        assertEquals(listOf("Alpha", "Chrome", "TikTok"), sorted.drop(3))
     }
 }

@@ -76,6 +76,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         vm.refreshHealth()
+        vm.loadInstalledApps()
         vm.syncProtectedDeviceNow()
     }
 

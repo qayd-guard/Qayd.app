@@ -1,15 +1,20 @@
 package com.qayd.android.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -18,6 +23,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -37,6 +43,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -46,10 +53,15 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qayd.android.ui.theme.LocalQaydPalette
@@ -130,15 +142,20 @@ fun LiquidGlassCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .shadow(
-                elevation = if (p.isDark) 10.dp else 14.dp,
-                shape = shape,
-                ambientColor = p.glassShadow,
-                spotColor = p.glassShadow
+            .then(
+                if (!p.isDark) {
+                    Modifier.shadow(
+                        elevation = 12.dp,
+                        shape = shape,
+                        ambientColor = p.glassShadow,
+                        spotColor = p.glassShadow
+                    )
+                } else Modifier
             )
             .clip(shape)
             .background(bgBrush)
-            .border(width = 1.dp, color = p.glassBorder, shape = shape)
+            .border(width = if (p.isDark && strong) 1.2.dp else 1.dp, color = p.glassBorder, shape = shape)
+            .animateContentSize(animationSpec = QaydSprings.SizeSmooth)
             .padding(contentPadding),
         content = content
     )
@@ -172,46 +189,67 @@ fun LiquidSwitch(
     enabled: Boolean = true
 ) {
     val p = LocalQaydPalette.current
-    val trackW = 50.dp
-    val trackH = 29.dp
-    val thumbSize = 23.dp
+    val haptics = LocalHapticFeedback.current
+    val trackW = 52.dp
+    val trackH = 30.dp
+    val thumbSize = 24.dp
     val thumbOffset by animateDpAsState(
         targetValue = if (checked) (trackW - thumbSize - 3.dp) else 3.dp,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.72f),
+        animationSpec = QaydSprings.DpSnappy,
         label = "sw_offset"
     )
+    val thumbScale by animateFloatAsState(
+        targetValue = if (checked) 1.0f else 0.94f,
+        animationSpec = QaydSprings.BouncyFloat,
+        label = "sw_scale"
+    )
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) p.accentEmerald else p.switchOff,
+        animationSpec = androidx.compose.animation.core.spring(stiffness = 420f),
+        label = "sw_color"
+    )
     val trackBrush = if (checked) {
-        Brush.horizontalGradient(listOf(p.accentSky, p.accentEmerald))
+        Brush.horizontalGradient(listOf(p.accentSky, trackColor))
     } else {
-        Brush.horizontalGradient(listOf(p.switchOff, p.switchOff))
+        Brush.horizontalGradient(listOf(trackColor, trackColor))
     }
 
-    // Force LTR layout inside the switch pill for predictable thumb slide
-    Box(
-        modifier = modifier
-            .size(trackW, trackH)
-            .clip(CircleShape)
-            .background(trackBrush)
-            .border(
-                1.dp,
-                if (checked) Color.White.copy(alpha = 0.4f) else p.glassBorderSoft,
-                CircleShape
-            )
-            .clickable(
-                enabled = enabled,
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { onCheckedChange(!checked) },
-        contentAlignment = Alignment.CenterStart
-    ) {
+    // Force LTR inside switch track so thumb offset moves predictably in RTL apps
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Box(
-            modifier = Modifier
-                .offset(x = thumbOffset)
-                .size(thumbSize)
-                .shadow(3.dp, CircleShape)
+            modifier = modifier
+                .size(trackW, trackH)
                 .clip(CircleShape)
-                .background(Color.White)
-        )
+                .background(trackBrush)
+                .border(
+                    1.dp,
+                    if (checked) Color.White.copy(alpha = 0.4f) else p.glassBorderSoft,
+                    CircleShape
+                )
+                .liquidPressScale(enabled = enabled, pressedScale = 0.93f)
+                .clickable(
+                    enabled = enabled,
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onCheckedChange(!checked)
+                },
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffset)
+                    .size(thumbSize)
+                    .graphicsLayer {
+                        scaleX = thumbScale
+                        scaleY = thumbScale
+                    }
+                    .shadow(4.dp, CircleShape)
+                    .clip(CircleShape)
+                    .background(Color.White)
+            )
+        }
     }
 }
 
@@ -242,7 +280,7 @@ fun PillButton(
             .clip(CircleShape)
             .background(if (enabled) bgBrush else Brush.horizontalGradient(listOf(p.switchOff, p.switchOff)))
             .border(1.dp, borderColor, CircleShape)
-            .clickable(enabled = enabled, onClick = onClick)
+            .liquidClickable(enabled = enabled, pressedScale = 0.945f, onClick = onClick)
             .padding(
                 horizontal = if (compact) 12.dp else 18.dp,
                 vertical = if (compact) 7.dp else 11.dp
@@ -269,34 +307,69 @@ fun PillButton(
 fun GlassChip(
     label: String,
     accent: Color? = null,
+    pendingLabel: String? = null,
+    onCancelPending: (() -> Unit)? = null,
     onRemove: (() -> Unit)? = null
 ) {
     val p = LocalQaydPalette.current
-    val border = accent?.copy(alpha = 0.45f) ?: p.glassBorder
+    val isPending = !pendingLabel.isNullOrBlank() && onCancelPending != null
+    val effectiveAccent = if (isPending) p.amber else accent
+    val border = effectiveAccent?.copy(alpha = 0.45f) ?: p.glassBorder
     Row(
         modifier = Modifier
             .clip(CircleShape)
-            .background(accent?.copy(alpha = 0.14f) ?: p.chipBg)
+            .background(effectiveAccent?.copy(alpha = 0.14f) ?: p.chipBg)
             .border(1.dp, border, CircleShape)
-            .padding(start = 12.dp, end = if (onRemove != null) 6.dp else 12.dp, top = 6.dp, bottom = 6.dp),
+            .animateContentSize(animationSpec = QaydSprings.SizeSmooth)
+            .padding(
+                start = 12.dp,
+                end = if (onRemove != null || isPending) 6.dp else 12.dp,
+                top = 6.dp,
+                bottom = 6.dp
+            ),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = label,
-            color = accent ?: p.textPrimary,
+            color = effectiveAccent ?: p.textPrimary,
             fontSize = 12.5.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-        if (onRemove != null) {
+        if (isPending) {
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "• $pendingLabel",
+                color = p.amber,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+            Spacer(Modifier.width(5.dp))
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(p.amber.copy(alpha = 0.24f))
+                    .liquidClickable(pressedScale = 0.86f, onClick = onCancelPending!!),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Rounded.Close,
+                    contentDescription = "إلغاء الطلب المعلّق",
+                    tint = p.textPrimary,
+                    modifier = Modifier.size(12.dp)
+                )
+            }
+        } else if (onRemove != null) {
             Spacer(Modifier.width(6.dp))
             Box(
                 modifier = Modifier
                     .size(20.dp)
                     .clip(CircleShape)
                     .background(p.textMuted.copy(alpha = 0.16f))
-                    .clickable(onClick = onRemove),
+                    .liquidClickable(pressedScale = 0.86f, onClick = onRemove),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -318,41 +391,73 @@ fun SegmentedGlass(
     modifier: Modifier = Modifier
 ) {
     val p = LocalQaydPalette.current
-    Row(
+    val haptics = LocalHapticFeedback.current
+    val safeIndex = selectedIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
+    val gap = 4.dp
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
             .clip(CircleShape)
             .background(p.chipBg)
             .border(1.dp, p.glassBorder, CircleShape)
-            .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+            .padding(gap)
     ) {
-        items.forEachIndexed { idx, label ->
-            val selected = idx == selectedIndex
-            val bg by animateColorAsState(
-                targetValue = if (selected) p.navActivePill else Color.Transparent,
-                label = "seg_bg"
-            )
-            val fg by animateColorAsState(
-                targetValue = if (selected) p.textPrimary else p.textSecondary,
-                label = "seg_fg"
-            )
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(CircleShape)
-                    .background(bg)
-                    .clickable { onSelect(idx) }
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = label,
-                    color = fg,
-                    fontSize = 12.5.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    maxLines = 1
+        val count = items.size.coerceAtLeast(1)
+        val segWidth = maxWidth / count
+        val indicatorOffset by animateDpAsState(
+            targetValue = segWidth * safeIndex,
+            animationSpec = QaydSprings.DpSnappy,
+            label = "seg_slide"
+        )
+        // Physically gliding glass capsule (iOS UISegmentedControl fluid motion!)
+        Box(
+            modifier = Modifier
+                .offset(x = indicatorOffset)
+                .width(segWidth)
+                .height(36.dp)
+                .shadow(
+                    elevation = if (p.isDark) 4.dp else 6.dp,
+                    shape = CircleShape,
+                    ambientColor = p.glassShadow,
+                    spotColor = p.glassShadow
                 )
+                .clip(CircleShape)
+                .background(p.navActivePill)
+                .border(0.8.dp, p.glassBorder, CircleShape)
+        )
+        Row(modifier = Modifier.fillMaxWidth()) {
+            items.forEachIndexed { idx, label ->
+                val selected = idx == safeIndex
+                val fg by animateColorAsState(
+                    targetValue = if (selected) p.textPrimary else p.textSecondary,
+                    animationSpec = androidx.compose.animation.core.spring(stiffness = 460f),
+                    label = "seg_fg"
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(CircleShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            if (idx != safeIndex) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelect(idx)
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        color = fg,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }
@@ -364,46 +469,61 @@ fun QaydToggleRow(
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
-    badge: String? = null
+    badge: String? = null,
+    pendingContent: (@Composable () -> Unit)? = null
 ) {
     val p = LocalQaydPalette.current
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .animateContentSize(animationSpec = QaydSprings.SizeSmooth)
+            .padding(vertical = 9.dp)
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = title,
-                    color = p.textPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                if (!badge.isNullOrBlank()) {
-                    Spacer(Modifier.width(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(p.accentEmerald.copy(alpha = 0.16f))
-                            .border(1.dp, p.accentEmerald.copy(alpha = 0.35f), CircleShape)
-                            .padding(horizontal = 7.dp, vertical = 2.dp)
-                    ) {
-                        Text(badge, color = p.accentEmerald, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = title,
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (!badge.isNullOrBlank()) {
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(p.accentEmerald.copy(alpha = 0.16f))
+                                .border(1.dp, p.accentEmerald.copy(alpha = 0.35f), CircleShape)
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Text(badge, color = p.accentEmerald, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    color = p.textMuted,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp
+                )
             }
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                color = p.textMuted,
-                fontSize = 11.5.sp,
-                lineHeight = 16.sp
-            )
+            LiquidSwitch(checked = checked, onCheckedChange = onCheckedChange)
         }
-        LiquidSwitch(checked = checked, onCheckedChange = onCheckedChange)
+        AnimatedVisibility(
+            visible = pendingContent != null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Box(modifier = Modifier.padding(top = 6.dp)) {
+                pendingContent?.invoke()
+            }
+        }
     }
 }
 
@@ -417,40 +537,90 @@ fun FloatingNavCapsule(
     modifier: Modifier = Modifier
 ) {
     val p = LocalQaydPalette.current
-    Row(
+    val haptics = LocalHapticFeedback.current
+    val activeIdx = items.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
+
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 12.dp)
-            .shadow(elevation = 20.dp, shape = CircleShape, ambientColor = p.glassShadow, spotColor = p.glassShadow)
+            .shadow(elevation = 22.dp, shape = CircleShape, ambientColor = p.glassShadow, spotColor = p.glassShadow)
             .clip(CircleShape)
             .background(p.navBg)
             .border(1.dp, p.glassBorder, CircleShape)
-            .padding(6.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(6.dp)
     ) {
-        items.forEach { item ->
-            val active = item.id == selectedId
-            val bg by animateColorAsState(if (active) p.navActivePill else Color.Transparent, label = "nav_bg")
-            val fg by animateColorAsState(if (active) p.accentSky else p.textSecondary, label = "nav_fg")
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(CircleShape)
-                    .background(bg)
-                    .clickable { onSelect(item.id) }
-                    .padding(vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Icon(item.icon, contentDescription = item.label, tint = fg, modifier = Modifier.size(21.dp))
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = item.label,
-                    color = fg,
-                    fontSize = 11.sp,
-                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                    maxLines = 1
+        val count = items.size.coerceAtLeast(1)
+        val itemWidth = maxWidth / count
+        val capsuleOffset by animateDpAsState(
+            targetValue = itemWidth * activeIdx,
+            animationSpec = QaydSprings.DpSmooth,
+            label = "nav_capsule_slide"
+        )
+        // Physically sliding liquid glass indicator (iOS 26 Liquid Glass tab bar feel!)
+        Box(
+            modifier = Modifier
+                .offset(x = capsuleOffset)
+                .width(itemWidth)
+                .height(54.dp)
+                .clip(CircleShape)
+                .background(p.navActivePill)
+                .border(0.8.dp, p.glassBorder, CircleShape)
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            items.forEachIndexed { idx, item ->
+                val active = idx == activeIdx
+                val fg by animateColorAsState(
+                    targetValue = if (active) p.accentSky else p.textSecondary,
+                    animationSpec = androidx.compose.animation.core.spring(stiffness = 440f),
+                    label = "nav_fg"
                 )
+                val iconScale by animateFloatAsState(
+                    targetValue = if (active) 1.12f else 0.96f,
+                    animationSpec = QaydSprings.BouncyFloat,
+                    label = "nav_icon_scale"
+                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(54.dp)
+                        .clip(CircleShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            if (!active) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelect(item.id)
+                            }
+                        },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        item.icon,
+                        contentDescription = item.label,
+                        tint = fg,
+                        modifier = Modifier
+                            .size(21.dp)
+                            .graphicsLayer {
+                                scaleX = iconScale
+                                scaleY = iconScale
+                            }
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = item.label,
+                        color = fg,
+                        fontSize = 11.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1
+                    )
+                }
             }
         }
     }

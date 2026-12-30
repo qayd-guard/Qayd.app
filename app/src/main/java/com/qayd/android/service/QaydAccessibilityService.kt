@@ -6,12 +6,16 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Browser
 import android.provider.Telephony
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.InputMethodManager
 import com.qayd.android.QaydApplication
 import com.qayd.android.core.model.BlockLogEntry
+import com.qayd.android.core.model.BrowserSpec
 import com.qayd.android.core.model.CompiledKeywordEngine
 import com.qayd.android.core.model.DomainRules
 import com.qayd.android.core.model.FocusEvaluator
@@ -27,17 +31,35 @@ import kotlinx.coroutines.launch
 import java.time.LocalDateTime
 import java.util.Locale
 
+private sealed class BlockRecovery {
+    data class GoHome(val redirectUrl: String? = null) : BlockRecovery()
+    data class RedirectBrowserTab(val browserPkg: String, val targetUrl: String) : BlockRecovery()
+    data class BackWithLoopGuard(
+        val pkg: String,
+        val isBrowser: Boolean,
+        val fallbackUrl: String?,
+        val signature: String
+    ) : BlockRecovery()
+}
+
 /**
- * Primary Filtering & Anti-Tamper Engine (v2.0.0 — DNS VPN removed per user request):
- * - Instant synchronous overlay BEFORE/WITH Back+Home on tamper attempts (zero debounce!).
- * - Full bounded tree scan (rootInActiveWindow + interactive popup windows) across ALL apps
- *   INCLUDING Settings, App Info, package installers, Play Store, Telegram, WhatsApp, browsers, etc.
- * - Precompiled O(n) Aho-Corasick CompiledKeywordEngine (rebuilt only when config reference changes!).
- * - Optional real-time blocking while typing in search/EditText fields (skips password fields).
- * - Monitors newly installed/removed apps & refreshes browser cache live.
+ * Primary Filtering & Anti-Tamper Engine (v2.2.0):
+ * - Ultra-fast anti-uninstall / Settings tamper guard using native findAccessibilityNodeInfosByText
+ *   BEFORE any BFS traversal (instant 0ms opaque overlay + Back + Home + backup Home).
+ * - Rock-solid browser URL extraction across ALL 14 supported browsers (known viewIds + smart
+ *   toolbar fallback + split-screen window scan + invisible bidi char cleanup).
+ * - Loop-proof block dismissal:
+ *     * Image/Video search redirects the browser tab straight back to the "All" web results URL.
+ *     * Domains & keywords step back once after hiding the overlay; if the exact same offending
+ *       page re-triggers within 3 seconds, the tab is automatically redirected to a safe URL!
+ * - Accurate Video & Image search blocking (URL params + paths + tab click/selected + result cues).
+ * - Accurate Telegram Global Search blocking (allows local in-chat message search when distinguishable).
+ * - Strengthened YouTube Shorts, Instagram Reels & Search, Facebook Reels, TikTok,
+ *   Snapchat Stories/Spotlight, and WhatsApp Channels blocking.
  */
 class QaydAccessibilityService : AccessibilityService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var overlay: QaydBlockOverlay
     private val packageReceiver = QaydPackageReceiver()
 
@@ -59,7 +81,6 @@ class QaydAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastForegroundAppPkg: String = ""
 
-    // Precompiled immutable snapshots for zero-allocation event handling
     @Volatile
     private var lastConfigRef: QaydConfig? = null
 
@@ -71,28 +92,29 @@ class QaydAccessibilityService : AccessibilityService() {
 
     private var lastSafeSearchRedirectAt = 0L
     private var lastSafeSearchUrl = ""
+    private var lastTabRedirectAt = 0L
+    private var lastTabRedirectUrl = ""
     private var lastBlockAt = 0L
     private var lastBlockKey = ""
     private var lastTreeScanAt = 0L
+    private var lastBrowserPkg: String? = null
     private var lastBrowserHost: String? = null
+    private var lastBrowserUrl: String? = null
+
+    // Loop-prevention state
+    private var activeRecovery: BlockRecovery = BlockRecovery.GoHome()
+    private var lastDismissedSig: String = ""
+    private var lastDismissedAtMs: Long = 0L
+    private var sameBlockStreak: Int = 0
+    private var ignoreEventsUntilMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         isConnected = true
         instance = this
 
-        overlay = QaydBlockOverlay(this) { goHome, redirectUrl ->
-            if (goHome) {
-                performGlobalAction(GLOBAL_ACTION_HOME)
-            }
-            if (!redirectUrl.isNullOrBlank()) {
-                runCatching {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(redirectUrl)).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    startActivity(intent)
-                }
-            }
+        overlay = QaydBlockOverlay(this) {
+            executeRecoveryOnDismiss()
         }
         overlay.attach()
 
@@ -103,6 +125,7 @@ class QaydAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         isConnected = false
         if (instance === this) instance = null
+        mainHandler.removeCallbacksAndMessages(null)
         if (receiverRegistered) {
             runCatching { unregisterReceiver(packageReceiver) }
             receiverRegistered = false
@@ -141,12 +164,18 @@ class QaydAccessibilityService : AccessibilityService() {
         if (!cfg.protectionEnabled) return
         if (pkg == packageName) return
 
-        // If overlay is already shown, keep swallowing touches and ignore background noise
         if (::overlay.isInitialized && overlay.isShowing()) {
             return
         }
 
-        // Resolve real foreground app when events originate from an IME keyboard (e.g., Gboard suggestion strip)
+        // Brief grace window right after dismissing with Back so the departing frame doesn't re-fire
+        val nowMs = System.currentTimeMillis()
+        val isTamperApp = pkg in DomainRules.SETTINGS_PACKAGES || pkg in DomainRules.PACKAGE_INSTALLER_PACKAGES
+        if (!isTamperApp && nowMs < ignoreEventsUntilMs) {
+            return
+        }
+
+        // Resolve real foreground app when events originate from an IME keyboard
         val isImeEvent = pkg in cachedImePackages || IME_PKG_REGEX.containsMatchIn(pkg)
         if (isImeEvent) {
             if (!cfg.blockWhileTyping) return
@@ -159,9 +188,10 @@ class QaydAccessibilityService : AccessibilityService() {
             val imeText = collectEventOnlyText(event)
             if (imeText.length < 2) return
             val imeEngine = ensureCompiled(cfg)
-            val imeHost = if (effectivePkg in DomainRules.SUPPORTED_BROWSER_MAP) lastBrowserHost else null
+            val imeHost = if (effectivePkg in DomainRules.SUPPORTED_BROWSER_MAP && effectivePkg == lastBrowserPkg) lastBrowserHost else null
             val imeHit = imeEngine.findViolation(imeText, effectivePkg, imeHost)
             if (imeHit != null) {
+                val safeUrl = safeFallbackUrl(cfg)
                 triggerBlockInstant(
                     app = app,
                     cfg = cfg,
@@ -169,7 +199,11 @@ class QaydAccessibilityService : AccessibilityService() {
                     category = "كلمة محظورة",
                     detail = if (imeHost != null) "كلمة مطابقة داخل $imeHost: «${imeHit.rule.keyword}»"
                     else "كلمة مطابقة داخل ${appLabel(effectivePkg)}: «${imeHit.rule.keyword}»",
-                    goHome = effectivePkg !in DomainRules.SUPPORTED_BROWSER_MAP && effectivePkg !in DomainRules.SETTINGS_PACKAGES,
+                    recovery = if (effectivePkg in DomainRules.SUPPORTED_BROWSER_MAP) {
+                        BlockRecovery.BackWithLoopGuard(effectivePkg, true, safeUrl, "kw|$effectivePkg|${imeHit.rule.id}")
+                    } else {
+                        BlockRecovery.BackWithLoopGuard(effectivePkg, false, null, "kw|$effectivePkg|${imeHit.rule.id}")
+                    },
                     isTamper = false
                 )
             }
@@ -177,19 +211,25 @@ class QaydAccessibilityService : AccessibilityService() {
         }
 
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != "com.android.systemui") {
-            lastForegroundAppPkg = pkg
+            if (lastForegroundAppPkg != pkg) {
+                lastForegroundAppPkg = pkg
+                if (pkg !in DomainRules.SUPPORTED_BROWSER_MAP) {
+                    lastBrowserPkg = null
+                    lastBrowserHost = null
+                    lastBrowserUrl = null
+                }
+            }
         }
 
         val engine = ensureCompiled(cfg)
 
-        // Check tamper guard FIRST on Settings / PackageInstaller / DeviceAdminAdd (NEVER skip!)
-        val isTamperApp = pkg in DomainRules.SETTINGS_PACKAGES || pkg in DomainRules.PACKAGE_INSTALLER_PACKAGES
+        // 1. ULTRA-FAST Tamper Guard on Settings / PackageInstaller / DeviceAdminAdd (NEVER skip!)
         val eventCls = event.className?.toString().orEmpty()
         if (isTamperApp || eventCls.contains("DeviceAdminAdd", ignoreCase = true)) {
-            val tamperText = collectWindowAndEventText(event, maxNodes = 160, skipPasswords = true, forceFullScan = true)
-            if (handleTamperGuard(app, cfg, pkg, eventCls, tamperText)) return
+            if (handleTamperGuardFast(app, cfg, pkg, event, eventCls)) return
 
             // Fall through so user's KeywordRule rules (e.g. "private dns" / "كوكو") ALSO work in Settings!
+            val tamperText = collectWindowAndEventText(event, maxNodes = 120, skipPasswords = true, forceFullScan = true)
             if (tamperText.length >= 2) {
                 val settingsHit = engine.findViolation(tamperText, pkg, null)
                 if (settingsHit != null) {
@@ -199,10 +239,9 @@ class QaydAccessibilityService : AccessibilityService() {
                         pkg = pkg,
                         category = "كلمة محظورة (الإعدادات)",
                         detail = "كلمة مطابقة داخل ${appLabel(pkg)}: «${settingsHit.rule.keyword}»",
-                        goHome = false,
+                        recovery = BlockRecovery.BackWithLoopGuard(pkg, false, null, "kw|$pkg|${settingsHit.rule.id}"),
                         isTamper = false
                     )
-                    return
                 }
             }
             return
@@ -220,7 +259,7 @@ class QaydAccessibilityService : AccessibilityService() {
                 pkg = pkg,
                 category = "وضع التركيز",
                 detail = "وضع التركيز نشط (${focus.reason}) — هذا التطبيق خارج القائمة المسموح بها مؤقتاً.",
-                goHome = true,
+                recovery = BlockRecovery.GoHome(),
                 isTamper = false
             )
             return
@@ -234,7 +273,7 @@ class QaydAccessibilityService : AccessibilityService() {
                 pkg = pkg,
                 category = "تطبيق محظور",
                 detail = "التطبيق (${appLabel(pkg)}) موجود في قائمة التطبيقات المحظورة.",
-                goHome = true,
+                recovery = BlockRecovery.GoHome(),
                 isTamper = false
             )
             return
@@ -248,13 +287,13 @@ class QaydAccessibilityService : AccessibilityService() {
                 pkg = pkg,
                 category = "حظر TikTok",
                 detail = "تطبيق TikTok محظور في إعدادات قَيد.",
-                goHome = true,
+                recovery = BlockRecovery.GoHome(),
                 isTamper = false
             )
             return
         }
 
-        // 5. Unsupported Browser Blocking
+        // 5. Supported / Unsupported Browser Blocking
         val isSupportedBrowser = pkg in DomainRules.SUPPORTED_BROWSER_MAP
         if (isSupportedBrowser && pkg !in cfg.allowedBrowsers) {
             triggerBlockInstant(
@@ -263,7 +302,7 @@ class QaydAccessibilityService : AccessibilityService() {
                 pkg = pkg,
                 category = "متصفح غير مسموح",
                 detail = "المتصفح (${appLabel(pkg)}) غير مُدرج في قائمة المتصفحات المسموح بها.",
-                goHome = true,
+                recovery = BlockRecovery.GoHome(),
                 isTamper = false
             )
             return
@@ -274,54 +313,74 @@ class QaydAccessibilityService : AccessibilityService() {
                 cfg = cfg,
                 pkg = pkg,
                 category = "متصفح غير مدعوم",
-                detail = "المتصفح (${appLabel(pkg)}) غير مدعوم. استخدم متصفحاً مدعوماً لضمان الحماية.",
-                goHome = true,
+                detail = "المتصفح (${appLabel(pkg)}) غير مدعوم. استخدم أحد المتصفحات المدعومة لضمان الحماية.",
+                recovery = BlockRecovery.GoHome(),
                 isTamper = false
             )
             return
         }
 
-        // 6. Social-media Section Blockers
-        if (handleSocialSectionBlockers(app, cfg, event, pkg)) return
-
-        // 7. Browser URL Bar Inspection (Adult blocklist + custom domains + SafeSearch rewrite)
-        var currentHost: String? = null
-        val root = rootInActiveWindow
-        // Inspect secondary split-screen / floating browser windows too so Split-Screen cannot bypass blocking!
+        // 6. Inspect secondary split-screen / floating browser windows so Split-Screen cannot bypass blocking!
+        val safeUrl = safeFallbackUrl(cfg)
         val activeWindows = runCatching { windows }.getOrNull().orEmpty()
         for (w in activeWindows) {
             val wRoot = w.root ?: continue
             val wPkg = wRoot.packageName?.toString() ?: continue
             if (wPkg == packageName || wPkg == pkg) continue
             val wSpec = DomainRules.SUPPORTED_BROWSER_MAP[wPkg] ?: continue
-            val wUrl = wSpec.urlBarViewIds.firstNotNullOfOrNull { id -> findTextByViewId(wRoot, id) } ?: continue
+            val wUrl = extractBrowserUrl(wRoot, wSpec, null) ?: continue
             val wHost = DomainRules.extractHost(wUrl)
             if (wHost != null) {
                 val adultSet = if (cfg.blockAdultSites) app.blocklistUpdater.getDomains() else emptySet()
                 if (DomainRules.isDomainBlocked(wHost, adultSet, cachedCustomDomains, cfg.blockAdultSites, cfg.blockTikTok)) {
-                    triggerBlockInstant(app, cfg, wPkg, "موقع محظور (تقسيم شاشة)", "تم حظر النطاق: $wHost", goHome = false, isTamper = false)
+                    triggerBlockInstant(
+                        app, cfg, wPkg, "موقع محظور (تقسيم شاشة)", "تم حظر النطاق: $wHost",
+                        recovery = BlockRecovery.RedirectBrowserTab(wPkg, safeUrl),
+                        isTamper = false
+                    )
                     return
                 }
             }
+            if (cfg.blockImageVideoSearch && DomainRules.isImageOrVideoSearchUrl(wUrl)) {
+                val allUrl = DomainRules.stripImageVideoSearchUrl(wUrl) ?: safeUrl
+                triggerBlockInstant(
+                    app, cfg, wPkg, "بحث صور/فيديو", "تم حظر البحث عن الصور والفيديوهات.",
+                    recovery = BlockRecovery.RedirectBrowserTab(wPkg, allUrl),
+                    isTamper = false
+                )
+                return
+            }
             val wHit = engine.findViolation(wUrl, wPkg, wHost)
             if (wHit != null && cfg.blockWhileTyping) {
-                triggerBlockInstant(app, cfg, wPkg, "كلمة محظورة (تقسيم شاشة)", "كلمة مطابقة: «${wHit.rule.keyword}»", goHome = false, isTamper = false)
+                triggerBlockInstant(
+                    app, cfg, wPkg, "كلمة محظورة (تقسيم شاشة)", "كلمة مطابقة: «${wHit.rule.keyword}»",
+                    recovery = BlockRecovery.RedirectBrowserTab(wPkg, safeUrl),
+                    isTamper = false
+                )
                 return
             }
         }
+
+        // 7. Social-media Section Blockers (including Telegram global search!)
+        if (handleSocialSectionBlockers(app, cfg, event, pkg)) return
+
+        // 8. Browser URL Bar Inspection (Adult blocklist + custom domains + Image/Video URLs + SafeSearch rewrite)
+        var currentHost: String? = null
+        val browserRoot = if (isSupportedBrowser) findRootForPackage(pkg) else null
         if (isSupportedBrowser) {
-            val browserSpec = DomainRules.SUPPORTED_BROWSER_MAP[pkg]
-            val urlText = browserSpec?.urlBarViewIds?.firstNotNullOfOrNull { id ->
-                findTextByViewId(root, id)
-            } ?: event.source?.takeIf {
-                val vid = it.viewIdResourceName.orEmpty()
-                vid.contains("url_bar") || vid.contains("url_field") || vid.contains("omnibar")
-            }?.text?.toString()
+            val browserSpec = DomainRules.SUPPORTED_BROWSER_MAP[pkg]!!
+            val urlText = extractBrowserUrl(browserRoot, browserSpec, event)
 
             if (!urlText.isNullOrBlank()) {
-                currentHost = DomainRules.extractHost(urlText)
-                lastBrowserHost = currentHost
+                val cleanedUrl = DomainRules.cleanUrlText(urlText)
+                currentHost = DomainRules.extractHost(cleanedUrl)
+                lastBrowserPkg = pkg
+                lastBrowserUrl = cleanedUrl
+                if (currentHost != null) {
+                    lastBrowserHost = currentHost
+                }
 
+                // 8a. Domain block check (adult + custom + TikTok domains)
                 if (currentHost != null) {
                     val adultSet = if (cfg.blockAdultSites) app.blocklistUpdater.getDomains() else emptySet()
                     if (DomainRules.isDomainBlocked(
@@ -332,68 +391,125 @@ class QaydAccessibilityService : AccessibilityService() {
                             blockTikTok = cfg.blockTikTok
                         )
                     ) {
+                        val normHost = DomainRules.normalizeHost(currentHost)
+                        // Redirect directly to a safe URL on domain block so pressing "العودة" NEVER loops
+                        // through http->https or m.->www. redirect hops!
                         triggerBlockInstant(
                             app = app,
                             cfg = cfg,
                             pkg = pkg,
                             category = "موقع محظور",
-                            detail = "تم حظر النطاق: $currentHost",
-                            goHome = false,
+                            detail = "تم حظر النطاق: $normHost",
+                            recovery = BlockRecovery.RedirectBrowserTab(pkg, safeUrl),
                             isTamper = false
                         )
                         return
                     }
                 }
 
-                // Also check the raw URL bar text against KeywordRules (catches "لاكوكو" typed directly into address bar!)
-                val urlHit = engine.findViolation(urlText, pkg, currentHost)
+                // 8b. Image / Video Search URL check (strips back to "All" web results tab immediately!)
+                if (cfg.blockImageVideoSearch && DomainRules.isImageOrVideoSearchUrl(cleanedUrl)) {
+                    val allResultsUrl = DomainRules.stripImageVideoSearchUrl(cleanedUrl) ?: safeUrl
+                    val isVideo = VIDEO_URL_CUE_REGEX.containsMatchIn(cleanedUrl)
+                    triggerBlockInstant(
+                        app = app,
+                        cfg = cfg,
+                        pkg = pkg,
+                        category = if (isVideo) "بحث فيديو" else "بحث صور/فيديو",
+                        detail = if (isVideo) "تم حظر البحث عن الفيديوهات — سيتم إرجاعك لتبويب «الكل»."
+                        else "تم حظر البحث عن الصور والفيديوهات — سيتم إرجاعك لتبويب «الكل».",
+                        recovery = BlockRecovery.RedirectBrowserTab(pkg, allResultsUrl),
+                        isTamper = false
+                    )
+                    return
+                }
+
+                // 8c. Raw URL bar text against KeywordRules (catches "لاكوكو" typed directly into address bar!)
+                val urlHit = engine.findViolation(cleanedUrl, pkg, currentHost)
                 if (urlHit != null && (cfg.blockWhileTyping || event.source?.isFocused != true)) {
+                    val sig = "kw_url|$pkg|${urlHit.rule.id}"
                     triggerBlockInstant(
                         app = app,
                         cfg = cfg,
                         pkg = pkg,
                         category = "كلمة محظورة",
                         detail = "كلمة مطابقة في الرابط/البحث: «${urlHit.rule.keyword}»",
-                        goHome = false,
+                        recovery = if (isLoopRepeat(sig)) {
+                            BlockRecovery.RedirectBrowserTab(pkg, safeUrl)
+                        } else {
+                            BlockRecovery.BackWithLoopGuard(pkg, isBrowser = true, fallbackUrl = safeUrl, signature = sig)
+                        },
                         isTamper = false
                     )
                     return
                 }
 
-                val urlLower = urlText.lowercase(Locale.ROOT)
+                // 8d. Social video URLs inside browsers
+                val urlLower = cleanedUrl.lowercase(Locale.ROOT)
                 if (cfg.blockYouTubeShorts && urlLower.contains("youtube.com/shorts")) {
-                    triggerBlockInstant(app, cfg, pkg, "YouTube Shorts", "تم حظر مقاطع YouTube Shorts.", goHome = false, isTamper = false)
+                    triggerBlockInstant(
+                        app, cfg, pkg, "YouTube Shorts", "تم حظر مقاطع YouTube Shorts.",
+                        recovery = BlockRecovery.RedirectBrowserTab(pkg, "https://m.youtube.com/"),
+                        isTamper = false
+                    )
                     return
                 }
-                if (cfg.blockInstagramReels && urlLower.contains("instagram.com/reels")) {
-                    triggerBlockInstant(app, cfg, pkg, "Instagram Reels", "تم حظر مقاطع Instagram Reels.", goHome = false, isTamper = false)
+                if (cfg.blockInstagramReels && (urlLower.contains("instagram.com/reels") || urlLower.contains("instagram.com/reel/"))) {
+                    triggerBlockInstant(
+                        app, cfg, pkg, "Instagram Reels", "تم حظر مقاطع Instagram Reels.",
+                        recovery = BlockRecovery.RedirectBrowserTab(pkg, "https://www.instagram.com/"),
+                        isTamper = false
+                    )
                     return
                 }
-                if (cfg.blockSnapchatStories && (urlLower.contains("snapchat.com/discover") || urlLower.contains("snapchat.com/spotlight"))) {
-                    triggerBlockInstant(app, cfg, pkg, "Snapchat", "تم حظر قصص وأضواء Snapchat.", goHome = false, isTamper = false)
+                if (cfg.blockInstagramSearch && urlLower.contains("instagram.com/explore")) {
+                    triggerBlockInstant(
+                        app, cfg, pkg, "بحث Instagram", "تم حظر قسم البحث والاستكشاف في Instagram.",
+                        recovery = BlockRecovery.RedirectBrowserTab(pkg, "https://www.instagram.com/"),
+                        isTamper = false
+                    )
+                    return
+                }
+                if (cfg.blockFacebookReels && (urlLower.contains("facebook.com/reel") || urlLower.contains("facebook.com/reels"))) {
+                    triggerBlockInstant(
+                        app, cfg, pkg, "Facebook Reels", "تم حظر مقاطع Facebook Reels.",
+                        recovery = BlockRecovery.RedirectBrowserTab(pkg, "https://m.facebook.com/"),
+                        isTamper = false
+                    )
+                    return
+                }
+                if (cfg.blockSnapchatStories && (
+                        urlLower.contains("snapchat.com/discover") ||
+                            urlLower.contains("snapchat.com/spotlight") ||
+                            urlLower.contains("snapchat.com/stories")
+                        )
+                ) {
+                    triggerBlockInstant(
+                        app, cfg, pkg, "Snapchat", "تم حظر قصص وأضواء Snapchat.",
+                        recovery = BlockRecovery.RedirectBrowserTab(pkg, safeUrl),
+                        isTamper = false
+                    )
                     return
                 }
 
+                // 8e. SafeSearch enforcement (supports regional Google & Yahoo domains too!)
                 if (cfg.enforceSafeSearch) {
-                    val safeUrl = DomainRules.enforceSafeSearchUrl(urlText)
-                    if (safeUrl != null && shouldRedirectSafeSearch(safeUrl)) {
-                        runCatching {
-                            val redirect = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
-                                setPackage(pkg)
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                            }
-                            startActivity(redirect)
-                        }
+                    val safeRedirect = DomainRules.enforceSafeSearchUrl(cleanedUrl)
+                    if (safeRedirect != null && shouldRedirectSafeSearch(safeRedirect)) {
+                        redirectBrowserTab(pkg, safeRedirect)
                     }
                 }
             } else {
-                currentHost = lastBrowserHost
+                // Only reuse cached host if staying inside the exact same browser package
+                currentHost = if (lastBrowserPkg == pkg) lastBrowserHost else null
             }
         } else {
+            lastBrowserPkg = null
             lastBrowserHost = null
+            lastBrowserUrl = null
         }
 
-        // 8. Universal Keyword & Image/Video Search Scanning (ALL apps + EditText typing!)
+        // 9. Universal Keyword & Image/Video Search Scanning (ALL apps + EditText typing!)
         val source = event.source
         if (source?.isPassword == true) return
         val isTextChanged = event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
@@ -403,43 +519,85 @@ class QaydAccessibilityService : AccessibilityService() {
 
         val forceFullScan = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_VIEW_SELECTED ||
             isTextChanged
 
-        val text = collectWindowAndEventText(
-            event = event,
-            maxNodes = if (forceFullScan) 180 else 100,
-            skipPasswords = true,
-            forceFullScan = forceFullScan
-        )
-        if (text.length < 2) return
-
-        // Image / Video search blocker (Arabic + multilingual)
-        if (cfg.blockImageVideoSearch && (isSupportedBrowser || pkg == "com.google.android.googlequicksearchbox")) {
-            val isTabClick = event.eventType in setOf(
+        // Image / Video search tab click / selection / focus check BEFORE expensive BFS!
+        val isSearchSurface = isSupportedBrowser || pkg == "com.google.android.googlequicksearchbox"
+        if (cfg.blockImageVideoSearch && isSearchSurface) {
+            val isTabInteract = event.eventType in setOf(
                 AccessibilityEvent.TYPE_VIEW_CLICKED,
                 AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
-                AccessibilityEvent.TYPE_VIEW_FOCUSED
+                AccessibilityEvent.TYPE_VIEW_FOCUSED,
+                AccessibilityEvent.TYPE_VIEW_SELECTED
             )
-            val eventOnlyText = collectEventOnlyText(event)
-            if ((isTabClick && eventOnlyText.length in 2..28 && DomainRules.IMAGE_VIDEO_TAB_REGEX.containsMatchIn(eventOnlyText)) ||
-                DomainRules.IMAGE_VIDEO_RESULT_REGEX.containsMatchIn(text)
-            ) {
+            val eventOnlyText = collectEventOnlyText(event).ifBlank {
+                if (isTabInteract) collectShallowSourceText(event.source) else ""
+            }
+            if (isTabInteract && eventOnlyText.length in 2..80 && DomainRules.IMAGE_VIDEO_TAB_REGEX.containsMatchIn(eventOnlyText)) {
+                val strippedAllUrl = if (isSupportedBrowser && lastBrowserPkg == pkg) {
+                    lastBrowserUrl?.let { DomainRules.stripImageVideoSearchUrl(it) }
+                } else null
+                val recovery = when {
+                    strippedAllUrl != null -> BlockRecovery.RedirectBrowserTab(pkg, strippedAllUrl)
+                    isSupportedBrowser -> BlockRecovery.BackWithLoopGuard(pkg, true, safeUrl, "imgvid_tab|$pkg|$eventOnlyText")
+                    else -> BlockRecovery.BackWithLoopGuard(pkg, false, null, "imgvid_tab|$pkg")
+                }
+                val isVidLabel = VIDEO_LABEL_REGEX.containsMatchIn(eventOnlyText)
                 triggerBlockInstant(
                     app = app,
                     cfg = cfg,
                     pkg = pkg,
-                    category = "بحث صور/فيديو",
-                    detail = "تم حظر البحث عن الصور والفيديوهات.",
-                    goHome = false,
+                    category = if (isVidLabel) "بحث فيديو" else "بحث صور/فيديو",
+                    detail = if (isVidLabel) "تم حظر البحث عن الفيديوهات." else "تم حظر البحث عن الصور والفيديوهات.",
+                    recovery = recovery,
                     isTamper = false
                 )
                 return
             }
         }
 
+        val text = collectWindowAndEventText(
+            event = event,
+            maxNodes = if (forceFullScan) 160 else 90,
+            skipPasswords = true,
+            forceFullScan = forceFullScan
+        )
+        if (text.length < 2) return
+
+        // Image / Video search page content cues
+        if (cfg.blockImageVideoSearch && isSearchSurface && DomainRules.IMAGE_VIDEO_RESULT_REGEX.containsMatchIn(text)) {
+            val strippedAllUrl = if (isSupportedBrowser && lastBrowserPkg == pkg) {
+                lastBrowserUrl?.let { DomainRules.stripImageVideoSearchUrl(it) }
+            } else null
+            val sig = "imgvid_res|$pkg"
+            val recovery = when {
+                strippedAllUrl != null -> BlockRecovery.RedirectBrowserTab(pkg, strippedAllUrl)
+                isSupportedBrowser && isLoopRepeat(sig) -> BlockRecovery.RedirectBrowserTab(pkg, safeUrl)
+                isSupportedBrowser -> BlockRecovery.BackWithLoopGuard(pkg, true, safeUrl, sig)
+                else -> BlockRecovery.BackWithLoopGuard(pkg, false, null, sig)
+            }
+            triggerBlockInstant(
+                app = app,
+                cfg = cfg,
+                pkg = pkg,
+                category = "بحث صور/فيديو",
+                detail = "تم حظر البحث عن الصور والفيديوهات.",
+                recovery = recovery,
+                isTamper = false
+            )
+            return
+        }
+
         // Unified Aho-Corasick Keyword Rules check across ALL apps
         val hit = engine.findViolation(text, pkg, currentHost)
         if (hit != null) {
+            val sig = "kw|$pkg|${currentHost.orEmpty()}|${hit.rule.id}"
+            val recovery = when {
+                isSupportedBrowser && isLoopRepeat(sig) -> BlockRecovery.RedirectBrowserTab(pkg, safeUrl)
+                isSupportedBrowser -> BlockRecovery.BackWithLoopGuard(pkg, true, safeUrl, sig)
+                else -> BlockRecovery.BackWithLoopGuard(pkg, false, null, sig)
+            }
             triggerBlockInstant(
                 app = app,
                 cfg = cfg,
@@ -447,18 +605,25 @@ class QaydAccessibilityService : AccessibilityService() {
                 category = "كلمة محظورة",
                 detail = if (currentHost != null) "كلمة مطابقة داخل $currentHost: «${hit.rule.keyword}»"
                 else "كلمة مطابقة داخل ${appLabel(pkg)}: «${hit.rule.keyword}»",
-                goHome = !isSupportedBrowser,
+                recovery = recovery,
                 isTamper = false
             )
         }
     }
 
-    private fun handleTamperGuard(
+    /**
+     * Ultra-fast dual-path tamper guard:
+     * 1. Native AccessibilityNodeInfo.findAccessibilityNodeInfosByText() (~1-3ms on View Settings)
+     * 2. Bounded Compose-safe BFS fallback reading text + contentDescription + paneTitle
+     *    (catches Android 14/15 Jetpack Compose Settings SpaActivity App Info where
+     *    findAccessibilityNodeInfosByText can miss merged semantics nodes!).
+     */
+    private fun handleTamperGuardFast(
         app: QaydApplication,
         cfg: QaydConfig,
         pkg: String,
-        cls: String,
-        rawScreenText: String
+        event: AccessibilityEvent,
+        cls: String
     ): Boolean {
         val timerActive = ClockGuard.isUninstallProtectionActive(
             context = this,
@@ -471,10 +636,28 @@ class QaydAccessibilityService : AccessibilityService() {
         val uninstallLockActive = cfg.strictTamperLock && (app.accountabilityManager.isLockArmed() || timerActive)
         if (!uninstallLockActive) return false
 
-        val norm = KeywordMatcher.normalizeText(rawScreenText)
-        val targetsQayd = norm.contains("com.qayd.android") ||
-            QAYD_AR_WORD_REGEX.containsMatchIn(norm) ||
-            QAYD_EN_WORD_REGEX.containsMatchIn(norm)
+        val roots = collectCandidateRoots(pkg)
+        val eventTextNorm = KeywordMatcher.normalizeText(collectEventOnlyText(event))
+
+        // Path 1: Fast native text lookup
+        var targetsQayd = containsQaydIdentity(eventTextNorm) ||
+            roots.any { root ->
+                nodeMatchesText(root, "com.qayd.android") ||
+                    nodeMatchesText(root, "قَيد") ||
+                    nodeMatchesQaydArabic(root) ||
+                    nodeMatchesText(root, "Qayd")
+            }
+
+        var hasDangerCue = hasTamperDangerCue(eventTextNorm) || roots.any { root ->
+            TAMPER_SEARCH_TOKENS.any { token -> nodeMatchesText(root, token) }
+        }
+
+        // Path 2: Fast Compose-safe BFS fallback (crucial for Android 14/15 Settings SpaActivity!)
+        if (!targetsQayd || !hasDangerCue) {
+            val screenTextNorm = KeywordMatcher.normalizeText(collectTamperScreenTextFast(roots, maxNodes = 95))
+            if (!targetsQayd) targetsQayd = containsQaydIdentity(screenTextNorm)
+            if (!hasDangerCue) hasDangerCue = hasTamperDangerCue(screenTextNorm)
+        }
 
         // 1. Package Installer / Uninstaller confirmation dialog targeting Qayd -> INSTANT kick!
         if (pkg in DomainRules.PACKAGE_INSTALLER_PACKAGES && targetsQayd) {
@@ -488,25 +671,21 @@ class QaydAccessibilityService : AccessibilityService() {
             return true
         }
 
-        // 3. Settings screens targeting Qayd's App Info / Accessibility / Force Stop / Uninstall / Storage
+        // 3. Settings screens targeting Qayd's App Info / SpaActivity / Accessibility / Force Stop / Uninstall / Storage
         if (pkg in DomainRules.SETTINGS_PACKAGES) {
-            val isTopLevelHome = cls.endsWith("Settings") && !cls.contains("SubSettings") && !cls.contains("Details")
+            val isTopLevelHome = (cls.endsWith("Settings") || cls.endsWith("SettingsHomepageActivity")) &&
+                !cls.contains("SubSettings") && !cls.contains("Details") && !cls.contains("AppInfo") && !cls.contains("SpaActivity")
+
             if (!isTopLevelHome && targetsQayd) {
-                val dangerCue = norm.contains("الغاء التثبيت") || norm.contains("uninstall") ||
-                    norm.contains("ايقاف اجباري") || norm.contains("force stop") ||
-                    norm.contains("مسح البيانات") || norm.contains("clear data") ||
-                    norm.contains("مسح التخزين") || norm.contains("clear storage") ||
-                    norm.contains("تعطيل") || norm.contains("disable") ||
-                    norm.contains("حذف") || norm.contains("delete") ||
-                    norm.contains("امكانيه الوصول") || norm.contains("accessibility") ||
-                    norm.contains("تسهيل الاستخدام") || norm.contains("معلومات التطبيق") ||
-                    norm.contains("app info") || norm.contains("استخدام قيد") ||
-                    norm.contains("use qayd") || norm.contains("turn off") ||
+                val isCriticalSettingsScreen =
                     cls.contains("InstalledAppDetails", ignoreCase = true) ||
-                    cls.contains("AppInfo", ignoreCase = true) ||
-                    cls.contains("ToggleAccessibilityService", ignoreCase = true) ||
-                    cls.contains("AccessibilityService", ignoreCase = true)
-                if (dangerCue) {
+                        cls.contains("AppInfo", ignoreCase = true) ||
+                        cls.contains("AppDetails", ignoreCase = true) ||
+                        cls.contains("ToggleAccessibilityService", ignoreCase = true) ||
+                        cls.contains("AccessibilityService", ignoreCase = true) ||
+                        cls.contains("DeviceAdmin", ignoreCase = true)
+
+                if (isCriticalSettingsScreen || hasDangerCue) {
                     blockTamperInstant(
                         app, cfg, pkg,
                         "الحماية القصوى مفعّلة — استخدم شريك الأمان من داخل قَيد لتعديل الحماية أو الحذف."
@@ -517,7 +696,11 @@ class QaydAccessibilityService : AccessibilityService() {
 
             // 4. Date & Time guard whenever a Time Delay / Uninstall timer is running
             val anyTimer = app.configStore.pending.value.isNotEmpty() || timerActive
-            if (anyTimer && (cls.contains("DateTime", ignoreCase = true) || norm.contains("تعيين الوقت") || norm.contains("set time"))) {
+            if (anyTimer && (cls.contains("DateTime", ignoreCase = true) ||
+                    eventTextNorm.contains("تعيين الوقت") ||
+                    eventTextNorm.contains("set time") ||
+                    roots.any { nodeMatchesText(it, "تعيين الوقت") || nodeMatchesText(it, "Set time") })
+            ) {
                 blockTamperInstant(app, cfg, pkg, "لا يمكن تعديل الساعة أثناء سريان مؤقت الحماية أو التهدئة.")
                 return true
             }
@@ -525,18 +708,45 @@ class QaydAccessibilityService : AccessibilityService() {
         return false
     }
 
+    private fun collectTamperScreenTextFast(roots: List<AccessibilityNodeInfo>, maxNodes: Int): String {
+        val sb = StringBuilder(512)
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        roots.forEach { queue.addLast(it) }
+        var visited = 0
+        while (queue.isNotEmpty() && visited < maxNodes && sb.length < 3072) {
+            val node = queue.removeFirst()
+            visited++
+            node.text?.let { if (it.isNotBlank()) sb.append(it).append(' ') }
+            node.contentDescription?.let { if (it.isNotBlank()) sb.append(it).append(' ') }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                node.paneTitle?.let { if (it.isNotBlank()) sb.append(it).append(' ') }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                node.stateDescription?.let { if (it.isNotBlank()) sb.append(it).append(' ') }
+            }
+            val count = node.childCount
+            for (i in 0 until count) {
+                val child = node.getChild(i) ?: continue
+                if (visited + queue.size < maxNodes) queue.addLast(child)
+            }
+        }
+        return sb.toString()
+    }
+
     private fun blockTamperInstant(app: QaydApplication, cfg: QaydConfig, pkg: String, reason: String) {
-        // Show opaque touch-swallowing overlay SYNCHRONOUSLY FIRST (prevents tapping OK/Uninstall!)
-        // Then kick out with Back + Home immediately!
         triggerBlockInstant(
             app = app,
             cfg = cfg,
             pkg = pkg,
             category = "حماية ضد العبث",
             detail = reason,
-            goHome = true,
+            recovery = BlockRecovery.GoHome(),
             isTamper = true
         )
+        // Backup kick to Home right after transition settles so App Info never flashes back
+        mainHandler.postDelayed({
+            performGlobalAction(GLOBAL_ACTION_HOME)
+        }, 120L)
         scope.launch { app.accountabilityManager.sendTamperAlert(reason) }
     }
 
@@ -546,54 +756,165 @@ class QaydAccessibilityService : AccessibilityService() {
         event: AccessibilityEvent,
         pkg: String
     ): Boolean {
-        val viewId = event.source?.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+        val src = event.source
+        val viewId = src?.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
         val cls = event.className?.toString().orEmpty()
         val label = collectEventOnlyText(event).trim().lowercase(Locale.ROOT)
+        val hint = src?.hintText?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val isInteract = event.eventType in setOf(
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_SELECTED,
+            AccessibilityEvent.TYPE_VIEW_FOCUSED
+        )
+        val inAppBack = { key: String ->
+            BlockRecovery.BackWithLoopGuard(pkg, isBrowser = false, fallbackUrl = null, signature = key)
+        }
 
+        // YouTube Shorts
         if (cfg.blockYouTubeShorts && pkg in DomainRules.YOUTUBE_PACKAGES) {
-            if (viewId.contains("reel_player") || viewId.contains("shorts") ||
-                label == "shorts" || label == "شورتس"
-            ) {
-                triggerBlockInstant(app, cfg, pkg, "YouTube Shorts", "تم حظر مقاطع YouTube Shorts.", goHome = false, isTamper = false)
+            val hitByEvent = viewId.contains("reel_player") ||
+                viewId.contains("reel_watch") ||
+                viewId.contains("reel_progress") ||
+                viewId.contains("shorts_container") ||
+                viewId.contains("shorts_pivot") ||
+                (isInteract && (label == "shorts" || label == "شورتس"))
+            val hitByActiveRoot = !hitByEvent && (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) &&
+                hasAnyViewId(
+                    rootInActiveWindow,
+                    "$pkg:id/reel_player_page_container",
+                    "$pkg:id/reel_progress_bar",
+                    "$pkg:id/reel_recycler",
+                    "$pkg:id/reel_watch_fragment_root"
+                )
+            if (hitByEvent || hitByActiveRoot) {
+                triggerBlockInstant(app, cfg, pkg, "YouTube Shorts", "تم حظر مقاطع YouTube Shorts.", inAppBack("yt_shorts"), false)
                 return true
             }
         }
+
+        // Instagram Reels & Search/Explore
         if (pkg in DomainRules.INSTAGRAM_PACKAGES) {
-            if (cfg.blockInstagramReels && (viewId.contains(":id/reel_recycler") || viewId.contains("clips_tab"))) {
-                triggerBlockInstant(app, cfg, pkg, "Instagram Reels", "تم حظر مقاطع Instagram Reels.", goHome = false, isTamper = false)
-                return true
+            val root = rootInActiveWindow
+            if (cfg.blockInstagramReels) {
+                val hitReels = viewId.contains(":id/reel_recycler") ||
+                    viewId.contains("clips_tab") ||
+                    viewId.contains("clips_viewer") ||
+                    viewId.contains("clips_video_container") ||
+                    cls.contains("ClipsViewer", ignoreCase = true) ||
+                    (isInteract && (label == "reels" || label == "ريلز")) ||
+                    (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && hasAnyViewId(
+                        root,
+                        "$pkg:id/clips_viewer_view_pager",
+                        "$pkg:id/clips_video_container"
+                    ))
+                if (hitReels) {
+                    triggerBlockInstant(app, cfg, pkg, "Instagram Reels", "تم حظر مقاطع Instagram Reels.", inAppBack("ig_reels"), false)
+                    return true
+                }
             }
-            if (cfg.blockInstagramSearch && (viewId.contains("search_tab") || label in DomainRules.SEARCH_TAB_LABELS)) {
-                triggerBlockInstant(app, cfg, pkg, "بحث Instagram", "تم حظر قسم البحث والاستكشاف في Instagram.", goHome = false, isTamper = false)
-                return true
+            if (cfg.blockInstagramSearch) {
+                val isDmScreen = viewId.contains("direct_") || cls.contains("Direct", ignoreCase = true) ||
+                    hasAnyViewId(root, "$pkg:id/direct_inbox_action_bar", "$pkg:id/direct_thread_header")
+                val hitSearch = !isDmScreen && (
+                    viewId.contains("search_tab") ||
+                        viewId.contains("explore_action_bar") ||
+                        viewId.contains("action_bar_search_edit_text") ||
+                        viewId.contains("explore_grid") ||
+                        cls.contains("Explore", ignoreCase = true) ||
+                        (isInteract && label in DomainRules.SEARCH_TAB_LABELS) ||
+                        (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && hasAnyViewId(
+                            root,
+                            "$pkg:id/explore_action_bar",
+                            "$pkg:id/action_bar_search_edit_text"
+                        ))
+                    )
+                if (hitSearch) {
+                    triggerBlockInstant(app, cfg, pkg, "بحث Instagram", "تم حظر قسم البحث والاستكشاف في Instagram.", inAppBack("ig_search"), false)
+                    return true
+                }
             }
         }
+
+        // Facebook Reels
         if (cfg.blockFacebookReels && pkg in DomainRules.FACEBOOK_PACKAGES) {
-            if (viewId.contains(":id/reel_recycler") || label == "reels" || label == "ريلز") {
-                triggerBlockInstant(app, cfg, pkg, "Facebook Reels", "تم حظر مقاطع Facebook Reels.", goHome = false, isTamper = false)
+            val hitFbReels = viewId.contains(":id/reel_recycler") ||
+                viewId.contains("fb_shorts") ||
+                viewId.contains("reels_viewer") ||
+                viewId.contains("reels_tab") ||
+                viewId.contains("shorts_viewer") ||
+                cls.contains("ReelsViewer", ignoreCase = true) ||
+                cls.contains("FbShorts", ignoreCase = true) ||
+                (isInteract && (label == "reels" || label == "ريلز" || label == "مقاطع ريلز"))
+            if (hitFbReels) {
+                triggerBlockInstant(app, cfg, pkg, "Facebook Reels", "تم حظر مقاطع Facebook Reels.", inAppBack("fb_reels"), false)
                 return true
             }
         }
+
+        // Snapchat Stories & Spotlight
         if (cfg.blockSnapchatStories && pkg in DomainRules.SNAPCHAT_PACKAGES) {
-            if (viewId.contains("ngs_spotlight_icon_container") || viewId.contains("ngs_community_icon_container")) {
-                triggerBlockInstant(app, cfg, pkg, "Snapchat", "تم حظر قصص وأضواء Snapchat.", goHome = false, isTamper = false)
+            val hitSnap = viewId.contains("ngs_spotlight_icon_container") ||
+                viewId.contains("ngs_community_icon_container") ||
+                viewId.contains("spotlight") ||
+                viewId.contains("discover_feed") ||
+                (isInteract && label in SNAPCHAT_BLOCKED_LABELS)
+            if (hitSnap) {
+                triggerBlockInstant(app, cfg, pkg, "Snapchat", "تم حظر قصص وأضواء Snapchat.", inAppBack("snap_stories"), false)
                 return true
             }
         }
+
+        // WhatsApp Channels (allows Status/Updates tab; blocks Channels directory & channel viewer)
         if (cfg.blockWhatsAppChannels && pkg in DomainRules.WHATSAPP_PACKAGES) {
-            if (cls.contains("NewsletterDirectoryCategoriesActivity", ignoreCase = true) ||
-                cls.contains("Newsletter", ignoreCase = true)
-            ) {
-                triggerBlockInstant(app, cfg, pkg, "قنوات واتساب", "تم حظر قسم قنوات واتساب.", goHome = false, isTamper = false)
+            val root = rootInActiveWindow
+            val hitWaChannel = cls.contains("Newsletter", ignoreCase = true) ||
+                viewId.contains("newsletter_directory") ||
+                viewId.contains("channels_directory") ||
+                viewId.contains("newsletter_row") ||
+                (isInteract && label in WA_CHANNEL_LABELS) ||
+                (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && root != null &&
+                    (nodeMatchesText(root, "All channels") || nodeMatchesText(root, "جميع القنوات") ||
+                        nodeMatchesText(root, "Most active") || nodeMatchesText(root, "الأكثر نشاطاً")))
+            if (hitWaChannel) {
+                triggerBlockInstant(app, cfg, pkg, "قنوات واتساب", "تم حظر قسم قنوات واتساب.", inAppBack("wa_channels"), false)
                 return true
             }
         }
+
+        // Telegram Global Search (allows in-chat message search when clearly inside a single chat)
         if (cfg.blockTelegramSearch && DomainRules.TELEGRAM_REGEX.containsMatchIn(pkg)) {
-            if (cls.contains("EditText", ignoreCase = true) && label in DomainRules.SEARCH_TAB_LABELS) {
-                triggerBlockInstant(app, cfg, pkg, "بحث تيليجرام", "تم حظر البحث العام داخل تيليجرام.", goHome = false, isTamper = false)
-                return true
+            val isLocalChatSearch = hint.contains("messages") ||
+                hint.contains("in this chat") ||
+                hint.contains("في الرسائل") ||
+                hint.contains("في هذه المحادثة") ||
+                label.contains("search messages") ||
+                label.contains("بحث في الرسائل")
+
+            if (!isLocalChatSearch) {
+                val root = rootInActiveWindow
+                val hasGlobalHeader = root != null && TELEGRAM_GLOBAL_SEARCH_TOKENS.any { token ->
+                    nodeMatchesText(root, token)
+                }
+                val clickedGlobalTab = isInteract && label in TELEGRAM_GLOBAL_TAB_LABELS
+                val isGlobalSearchInputTyping = event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
+                    (cls.contains("EditText", ignoreCase = true) || viewId.contains("search")) &&
+                    (hint == "search" || hint == "بحث" || hint.isEmpty()) &&
+                    hasGlobalHeader
+
+                if (hasGlobalHeader || clickedGlobalTab || isGlobalSearchInputTyping) {
+                    // Only block on hasGlobalHeader if there is also an EditText/search active on screen
+                    val searchActive = clickedGlobalTab || isGlobalSearchInputTyping ||
+                        cls.contains("EditText", ignoreCase = true) ||
+                        (root != null && hasFocusedEditText(root))
+                    if (searchActive) {
+                        triggerBlockInstant(app, cfg, pkg, "بحث تيليجرام", "تم حظر البحث العام داخل تيليجرام.", inAppBack("tg_search"), false)
+                        return true
+                    }
+                }
             }
         }
+
         return false
     }
 
@@ -603,35 +924,49 @@ class QaydAccessibilityService : AccessibilityService() {
         pkg: String,
         category: String,
         detail: String,
-        goHome: Boolean,
+        recovery: BlockRecovery,
         isTamper: Boolean
     ) {
         val now = System.currentTimeMillis()
         val key = "$pkg|$category"
-        // NEVER debounce tamper-guard blocks!
-        if (!isTamper && key == lastBlockKey && now - lastBlockAt < 650L) return
+        if (!isTamper && key == lastBlockKey && now - lastBlockAt < 500L) return
         lastBlockKey = key
         lastBlockAt = now
 
-        // 1. Show touch-swallowing opaque overlay FIRST (synchronously in ~1 frame!)
+        activeRecovery = recovery
+        val buttonLabel = when (recovery) {
+            is BlockRecovery.GoHome -> "إغلاق"
+            is BlockRecovery.RedirectBrowserTab -> "العودة"
+            is BlockRecovery.BackWithLoopGuard -> "العودة"
+        }
+
+        // For RedirectBrowserTab (e.g. image/video search -> "All" tab), navigate the tab cleanly
+        // immediately so the user lands straight on the safe page the moment they dismiss!
+        if (recovery is BlockRecovery.RedirectBrowserTab) {
+            redirectBrowserTab(recovery.browserPkg, recovery.targetUrl)
+        }
+
+        // 1. Show touch-swallowing opaque overlay FIRST (synchronously on frame 0!)
         if (cfg.showBlockScreen && ::overlay.isInitialized) {
             overlay.show(
                 category = category,
                 reasonDetail = detail,
                 motivationalQuote = cfg.motivationalMessage,
                 countdownSeconds = if (isTamper) cfg.blockScreenCountdownSeconds.coerceAtLeast(2) else cfg.blockScreenCountdownSeconds,
-                goHomeOnDismiss = goHome,
-                redirectUrl = cfg.redirectUrlOnBlock
+                buttonLabel = buttonLabel
             )
         }
 
-        // 2. Immediately navigate back (and Home on tamper / non-browser blocks)
-        performGlobalAction(GLOBAL_ACTION_BACK)
-        if (isTamper || (goHome && !cfg.showBlockScreen)) {
+        // 2. For tamper / app / focus / silent blocks, act immediately!
+        //    For browser BackWithLoopGuard with visible overlay, WAIT until overlay hides so Back isn't swallowed!
+        if (isTamper || recovery is BlockRecovery.GoHome) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
             performGlobalAction(GLOBAL_ACTION_HOME)
+        } else if (!cfg.showBlockScreen) {
+            executeRecoveryOnDismiss()
         }
 
-        // 3. Log & optional tamper alert asynchronously (ZERO UI lag!)
+        // 3. Log & optional tamper alert asynchronously (zero UI lag!)
         val label = appLabel(pkg)
         scope.launch {
             app.configStore.appendLog(
@@ -649,12 +984,250 @@ class QaydAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun executeRecoveryOnDismiss() {
+        val recovery = activeRecovery
+        when (recovery) {
+            is BlockRecovery.GoHome -> {
+                performGlobalAction(GLOBAL_ACTION_HOME)
+                if (!recovery.redirectUrl.isNullOrBlank()) {
+                    openUrl(recovery.redirectUrl, null)
+                }
+            }
+            is BlockRecovery.RedirectBrowserTab -> {
+                // Only re-apply redirect if we didn't just redirect to this exact URL <1.8s ago
+                // (avoids hammering Chrome's IntentDispatcher and causing ANRs).
+                ignoreEventsUntilMs = System.currentTimeMillis() + 850L
+                sameBlockStreak = 0
+                lastDismissedSig = ""
+                if (recovery.targetUrl != lastTabRedirectUrl || (System.currentTimeMillis() - lastTabRedirectAt) > 1800L) {
+                    redirectBrowserTab(recovery.browserPkg, recovery.targetUrl)
+                }
+            }
+            is BlockRecovery.BackWithLoopGuard -> {
+                val now = System.currentTimeMillis()
+                if (recovery.signature == lastDismissedSig && now - lastDismissedAtMs < 3500L) {
+                    sameBlockStreak++
+                } else {
+                    lastDismissedSig = recovery.signature
+                    sameBlockStreak = 1
+                }
+                lastDismissedAtMs = now
+                ignoreEventsUntilMs = now + 380L
+
+                // Wait ~90ms after overlay hides so Android returns input focus to the underlying app/browser
+                mainHandler.postDelayed({
+                    if (recovery.isBrowser && sameBlockStreak >= 2 && !recovery.fallbackUrl.isNullOrBlank()) {
+                        // Infinite-loop breaker: swap the offending tab directly to the safe page!
+                        sameBlockStreak = 0
+                        lastDismissedSig = ""
+                        redirectBrowserTab(recovery.pkg, recovery.fallbackUrl)
+                    } else {
+                        performGlobalAction(GLOBAL_ACTION_BACK)
+                    }
+                }, 90L)
+            }
+        }
+    }
+
+    private fun isLoopRepeat(signature: String): Boolean {
+        return signature == lastDismissedSig && (System.currentTimeMillis() - lastDismissedAtMs) < 3500L
+    }
+
+    private fun safeFallbackUrl(cfg: QaydConfig): String {
+        val custom = cfg.redirectUrlOnBlock.trim()
+        return if (custom.startsWith("https://", true) || custom.startsWith("http://", true)) {
+            custom
+        } else {
+            "https://www.google.com/?safe=active"
+        }
+    }
+
+    private fun redirectBrowserTab(browserPkg: String, targetUrl: String) {
+        if (targetUrl.isBlank()) return
+        val now = System.currentTimeMillis()
+        if (targetUrl == lastTabRedirectUrl && now - lastTabRedirectAt < 1200L) return
+        lastTabRedirectUrl = targetUrl
+        lastTabRedirectAt = now
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                setPackage(browserPkg)
+                putExtra(Browser.EXTRA_APPLICATION_ID, browserPkg)
+                // Omit FLAG_ACTIVITY_CLEAR_TOP so Chrome reuses the tab smoothly without ANR spikes
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        }
+    }
+
+    private fun openUrl(targetUrl: String, pkg: String?) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                if (!pkg.isNullOrBlank()) setPackage(pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        }
+    }
+
     private fun shouldRedirectSafeSearch(url: String): Boolean {
         val now = System.currentTimeMillis()
         if (url == lastSafeSearchUrl && now - lastSafeSearchRedirectAt < 3500L) return false
         lastSafeSearchUrl = url
         lastSafeSearchRedirectAt = now
         return true
+    }
+
+    private fun findRootForPackage(pkg: String): AccessibilityNodeInfo? {
+        val active = rootInActiveWindow
+        if (active != null && active.packageName?.toString() == pkg) return active
+        return runCatching {
+            windows?.firstOrNull { it.root?.packageName?.toString() == pkg }?.root
+        }.getOrNull() ?: active
+    }
+
+    private fun collectCandidateRoots(pkg: String): List<AccessibilityNodeInfo> {
+        val list = ArrayList<AccessibilityNodeInfo>(3)
+        rootInActiveWindow?.let { if (it.packageName?.toString() != packageName) list.add(it) }
+        runCatching {
+            windows?.forEach { w ->
+                val r = w.root ?: return@forEach
+                val rPkg = r.packageName?.toString() ?: return@forEach
+                if (rPkg != packageName && (rPkg == pkg || rPkg in DomainRules.SETTINGS_PACKAGES || rPkg in DomainRules.PACKAGE_INSTALLER_PACKAGES)) {
+                    if (r !in list) list.add(r)
+                }
+            }
+        }
+        return list
+    }
+
+    /**
+     * Extracts the current URL/query from any of the 14 supported browsers:
+     * 1. Known viewIds (checking text first, then contentDescription)
+     * 2. Smart top-toolbar fallback for updated/custom browser layouts (e.g. 1DM, Spin, Web Video Cast, Firefox Lite)
+     * 3. Event source if its viewId looks like an address bar
+     */
+    private fun extractBrowserUrl(
+        root: AccessibilityNodeInfo?,
+        spec: BrowserSpec,
+        event: AccessibilityEvent?
+    ): String? {
+        if (root != null) {
+            for (id in spec.urlBarViewIds) {
+                val found = findTextByViewId(root, id)
+                if (!found.isNullOrBlank()) return found
+            }
+            // Smart fallback: inspect top toolbar nodes (bounded & fast)
+            val fallback = findUrlInToolbarFallback(root)
+            if (!fallback.isNullOrBlank()) return fallback
+        }
+
+        val src = event?.source
+        if (src != null) {
+            val vid = src.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+            if (URL_VIEW_ID_HINT.containsMatchIn(vid)) {
+                val t = src.text?.toString()?.takeIf { it.isNotBlank() }
+                if (t != null && !isPlaceholderHint(t, src.hintText?.toString())) return t
+            }
+        }
+        return null
+    }
+
+    private fun findUrlInToolbarFallback(root: AccessibilityNodeInfo): String? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.addLast(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 64) {
+            val node = queue.removeFirst()
+            visited++
+            val cls = node.className?.toString().orEmpty()
+            // Skip WebView content subtrees so our BFS budget always reaches bottom/top browser toolbars!
+            if (cls.contains("WebView", ignoreCase = true)) continue
+            val vid = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+            val text = node.text?.toString()?.trim().orEmpty()
+            if (text.isNotEmpty() && text.length <= 512 && !isPlaceholderHint(text, node.hintText?.toString())) {
+                if (URL_VIEW_ID_HINT.containsMatchIn(vid)) {
+                    return text
+                }
+                if (cls.contains("EditText", ignoreCase = true) && DomainRules.extractHost(text) != null) {
+                    return text
+                }
+            }
+            val count = node.childCount
+            for (i in 0 until count) {
+                val child = node.getChild(i) ?: continue
+                if (visited + queue.size < 64) queue.addLast(child)
+            }
+        }
+        return null
+    }
+
+    private fun collectShallowSourceText(src: AccessibilityNodeInfo?): String {
+        src ?: return ""
+        val sb = StringBuilder()
+        src.text?.let { if (it.isNotBlank()) sb.append(it).append(' ') }
+        src.contentDescription?.let { if (it.isNotBlank()) sb.append(it).append(' ') }
+        for (i in 0 until src.childCount.coerceAtMost(4)) {
+            val c = src.getChild(i) ?: continue
+            c.text?.let { if (it.isNotBlank()) sb.append(it).append(' ') }
+            c.contentDescription?.let { if (it.isNotBlank()) sb.append(it).append(' ') }
+        }
+        return sb.toString().trim()
+    }
+
+    private fun isPlaceholderHint(text: String, hint: String?): Boolean {
+        val t = text.trim().lowercase(Locale.ROOT)
+        if (!hint.isNullOrBlank() && t == hint.trim().lowercase(Locale.ROOT)) return true
+        return t in PLACEHOLDER_URL_TEXTS
+    }
+
+    private fun containsQaydIdentity(norm: String): Boolean {
+        if (norm.contains("com.qayd.android") || QAYD_EN_WORD_REGEX.containsMatchIn(norm)) return true
+        return QAYD_AR_APP_REGEX.containsMatchIn(norm)
+    }
+
+    private fun nodeMatchesQaydArabic(root: AccessibilityNodeInfo): Boolean {
+        val hits = runCatching { root.findAccessibilityNodeInfosByText("قيد") }.getOrNull().orEmpty()
+        for (n in hits) {
+            val raw = n.text?.toString().orEmpty()
+            if (raw.contains("قَيد")) return true
+            val norm = KeywordMatcher.normalizeText(raw)
+            if (QAYD_AR_APP_REGEX.containsMatchIn(norm)) return true
+        }
+        return false
+    }
+
+    private fun nodeMatchesText(root: AccessibilityNodeInfo, needle: String): Boolean =
+        runCatching { root.findAccessibilityNodeInfosByText(needle)?.isNotEmpty() == true }.getOrDefault(false)
+
+    private fun hasAnyViewId(root: AccessibilityNodeInfo?, vararg viewIds: String): Boolean {
+        root ?: return false
+        return viewIds.any { id ->
+            runCatching { root.findAccessibilityNodeInfosByViewId(id)?.isNotEmpty() == true }.getOrDefault(false)
+        }
+    }
+
+    private fun hasFocusedEditText(root: AccessibilityNodeInfo): Boolean {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.addLast(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 64) {
+            val n = queue.removeFirst()
+            visited++
+            val cls = n.className?.toString().orEmpty()
+            if (cls.contains("EditText", ignoreCase = true) && (n.isFocused || !n.text.isNullOrBlank())) {
+                return true
+            }
+            for (i in 0 until n.childCount) {
+                val c = n.getChild(i) ?: continue
+                if (visited + queue.size < 64) queue.addLast(c)
+            }
+        }
+        return false
+    }
+
+    private fun hasTamperDangerCue(norm: String): Boolean {
+        if (norm.isBlank()) return false
+        return TAMPER_NORM_TOKENS.any { norm.contains(it) }
     }
 
     private fun collectEventOnlyText(event: AccessibilityEvent): String {
@@ -669,10 +1242,6 @@ class QaydAccessibilityService : AccessibilityService() {
         return sb.toString().trim()
     }
 
-    /**
-     * Collects text from the event AND traverses active window + interactive popup windows
-     * using a fast bounded BFS (skips password fields, caps node count & chars to stay <1–2ms!).
-     */
     private fun collectWindowAndEventText(
         event: AccessibilityEvent,
         maxNodes: Int,
@@ -684,7 +1253,7 @@ class QaydAccessibilityService : AccessibilityService() {
         if (eventPart.isNotEmpty()) sb.append(eventPart).append(' ')
 
         val now = System.currentTimeMillis()
-        if (!forceFullScan && now - lastTreeScanAt < 55L) {
+        if (!forceFullScan && now - lastTreeScanAt < 50L) {
             return sb.toString().trim()
         }
         lastTreeScanAt = now
@@ -729,8 +1298,14 @@ class QaydAccessibilityService : AccessibilityService() {
 
     private fun findTextByViewId(root: AccessibilityNodeInfo?, viewId: String): String? {
         root ?: return null
-        val nodes = runCatching { root.findAccessibilityNodeInfosByViewId(viewId) }.getOrNull()
-        return nodes?.firstOrNull()?.text?.toString()?.takeIf { it.isNotBlank() }
+        val nodes = runCatching { root.findAccessibilityNodeInfosByViewId(viewId) }.getOrNull() ?: return null
+        for (node in nodes) {
+            val txt = node.text?.toString()?.trim()?.takeIf { it.isNotBlank() }
+            if (txt != null && !isPlaceholderHint(txt, node.hintText?.toString())) return txt
+            val cd = node.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }
+            if (cd != null && DomainRules.extractHost(cd) != null) return cd
+        }
+        return null
     }
 
     private fun isProtectedCorePackage(pkg: String): Boolean {
@@ -788,9 +1363,70 @@ class QaydAccessibilityService : AccessibilityService() {
     }.getOrDefault(pkg)
 
     companion object {
-        private val QAYD_AR_WORD_REGEX = Regex("""(?<![\p{L}])قيد(?![\p{L}])""")
+        // Matches standalone "قيد" for Qayd app, excluding Arabic OS status phrases like "قيد التشغيل"
+        private val QAYD_AR_APP_REGEX = Regex(
+            """(?<![\p{L}])قيد(?![\p{L}])(?!\s+(?:التشغيل|التثبيت|التحديث|التطوير|التقدم|التجهيز|الاستخدام|الانتظار|التحميل|العمل|الفحص|المعالجه|الايقاف|المراجعه|الارسال))"""
+        )
         private val QAYD_EN_WORD_REGEX = Regex("""(?<![\p{L}])qayd(?![\p{L}])""")
         private val IME_PKG_REGEX = Regex("""inputmethod|honeyboard|swiftkey|latinime|gboard|keyboard""", RegexOption.IGNORE_CASE)
+        private val URL_VIEW_ID_HINT = Regex(
+            """url_bar|url_field|url_view|url_bar_title|url_edit_text|display_url|omnibar|omnibox|address_bar|location_bar|et_url|search_box_text|search_src_text|search_edit_text|searchinput""",
+            RegexOption.IGNORE_CASE
+        )
+        private val VIDEO_URL_CUE_REGEX = Regex("""tbm=vid|udm=7|udm=39|ia=videos|iax=videos|/videos?|video\.search\.|video\.google\.|t=videos""", RegexOption.IGNORE_CASE)
+        private val VIDEO_LABEL_REGEX = Regex("""video|vidéo|vídeo|видео|فيديو|مقاطع|مرئيات""", RegexOption.IGNORE_CASE)
+
+        private val PLACEHOLDER_URL_TEXTS = setOf(
+            "search or type url",
+            "search or type web address",
+            "search or enter address",
+            "search or enter web address",
+            "enter search or web address",
+            "ابحث أو اكتب عنوان url",
+            "ابحث أو اكتب عنوان الويب",
+            "البحث أو كتابة عنوان ويب",
+            "البحث أو إدخال عنوان",
+            "بحث"
+        )
+
+        private val TAMPER_SEARCH_TOKENS = listOf(
+            "إلغاء التثبيت", "إلغاء تثبيت", "Uninstall", "Archive", "أرشفة",
+            "إيقاف إجباري", "فرض الإيقاف", "Force stop",
+            "مسح البيانات", "Clear data", "Clear storage", "مسح التخزين", "محو البيانات",
+            "تعطيل", "Disable", "حذف", "Delete", "إزالة", "Remove",
+            "إمكانية الوصول", "تسهيل الاستخدام", "Accessibility",
+            "معلومات التطبيق", "App info", "استخدام قَيد", "Use Qayd", "Turn off", "إيقاف التشغيل"
+        )
+
+        private val TAMPER_NORM_TOKENS = listOf(
+            "الغاء التثبيت", "الغاء تثبيت", "uninstall", "archive", "ارشفه",
+            "ايقاف اجباري", "فرض الايقاف", "force stop",
+            "مسح البيانات", "clear data", "clear storage", "مسح التخزين", "محو البيانات",
+            "تعطيل", "disable", "حذف", "delete", "ازاله", "remove",
+            "امكانيه الوصول", "تسهيل الاستخدام", "accessibility",
+            "معلومات التطبيق", "app info", "استخدام قيد", "use qayd", "turn off", "ايقاف التشغيل"
+        )
+
+        private val SNAPCHAT_BLOCKED_LABELS = setOf(
+            "spotlight", "discover", "stories", "الأضواء", "اضواء", "الاضواء", "اكتشف", "القصص", "قصص"
+        )
+
+        private val WA_CHANNEL_LABELS = setOf(
+            "find channels", "استكشاف القنوات", "تصفح القنوات", "البحث عن قنوات", "channels", "القنوات"
+        )
+
+        private val TELEGRAM_GLOBAL_SEARCH_TOKENS = listOf(
+            "Global search", "بحث عام", "البحث العام",
+            "Search globally", "بحث عالمي",
+            "Chats and contacts", "الدردشات وجهات الاتصال",
+            "Public posts", "منشورات عامة",
+            "Global results", "نتائج البحث العام"
+        )
+
+        private val TELEGRAM_GLOBAL_TAB_LABELS = setOf(
+            "channels", "القنوات", "قنوات", "posts", "منشورات", "المنشورات",
+            "apps", "التطبيقات", "public", "عام"
+        )
 
         @Volatile
         var isConnected: Boolean = false
@@ -798,6 +1434,5 @@ class QaydAccessibilityService : AccessibilityService() {
 
         @Volatile
         var instance: QaydAccessibilityService? = null
-            private set
     }
 }

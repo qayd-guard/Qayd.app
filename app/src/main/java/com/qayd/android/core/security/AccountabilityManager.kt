@@ -11,7 +11,8 @@ data class ChallengeCreationResult(
     val ok: Boolean,
     val requestId: String = "",
     val message: String = "",
-    val readyDelaySeconds: Long = 0L
+    val readyDelaySeconds: Long = 0L,
+    val alreadyPending: Boolean = false
 )
 
 data class ChallengeVerifyResult(
@@ -64,6 +65,14 @@ class AccountabilityManager(
         }
     }
 
+    fun findExistingPending(action: String, targetJson: String = ""): PendingChallenge? {
+        val normalizedTarget = targetJson.ifBlank { "{}" }
+        val targetHash = PartnerCrypto.sha256HexLower(normalizedTarget)
+        return store.pending.value.firstOrNull {
+            it.action == action && it.targetSha256.equals(targetHash, ignoreCase = true)
+        }
+    }
+
     suspend fun createChallenge(
         action: String,
         detail: String,
@@ -71,9 +80,23 @@ class AccountabilityManager(
     ): ChallengeCreationResult = withContext(Dispatchers.IO) {
         val cfg = store.get()
         val acc = cfg.accountability
-        val reqId = CryptoPrimitives.generateRequestId()
         val normalizedTarget = targetJson.ifBlank { "{}" }
         val targetHash = PartnerCrypto.sha256HexLower(normalizedTarget)
+
+        // Prevent duplicate pending requests for the exact same action & target!
+        val existing = store.pending.value.firstOrNull {
+            it.action == action && it.targetSha256.equals(targetHash, ignoreCase = true)
+        }
+        if (existing != null) {
+            return@withContext ChallengeCreationResult(
+                ok = false,
+                requestId = existing.requestId,
+                alreadyPending = true,
+                message = "يوجد طلب معلّق بالفعل لهذا الإجراء — يمكنك إلغاؤه من علامة X بجانبه أو من الطلبات المعلّقة."
+            )
+        }
+
+        val reqId = CryptoPrimitives.generateRequestId()
         val nowEp = ClockGuard.nowEpochSec()
         val bootCount = ClockGuard.currentBootCount(context)
 

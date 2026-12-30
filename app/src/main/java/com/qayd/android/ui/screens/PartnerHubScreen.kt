@@ -26,9 +26,9 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import com.qayd.android.ui.components.QaydTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -140,25 +140,19 @@ fun PartnerHubScreen(
                         fontSize = 12.sp
                     )
                     Spacer(Modifier.height(10.dp))
-                    OutlinedTextField(
+                    QaydTextField(
                         value = email,
                         onValueChange = { email = it },
-                        label = { Text("البريد الإلكتروني") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = qaydTextFieldColors()
+                        label = "البريد الإلكتروني",
+                        leadingIcon = Icons.Rounded.PhoneAndroid
                     )
                     Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
+                    QaydTextField(
                         value = password,
                         onValueChange = { password = it },
-                        label = { Text("كلمة المرور (6 خانات فأكثر)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = qaydTextFieldColors()
+                        label = "كلمة المرور (6 خانات فأكثر)",
+                        isPassword = true,
+                        leadingIcon = Icons.Rounded.Key
                     )
                     Spacer(Modifier.height(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

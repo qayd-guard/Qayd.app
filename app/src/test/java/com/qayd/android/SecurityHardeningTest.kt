@@ -200,11 +200,33 @@ class SecurityHardeningTest {
     }
 
     @Test
-    fun newMajorBrowsersAreSupported() {
+    fun supportedBrowsersMatchApprovedImageListOnlyAndExcludeYandex() {
         val map = DomainRules.SUPPORTED_BROWSER_MAP
-        assertTrue(map.containsKey("com.microsoft.emmx"))
-        assertTrue(map.containsKey("com.sec.android.app.sbrowser"))
-        assertTrue(map.containsKey("com.yandex.browser"))
-        assertTrue(map.containsKey("com.mi.globalbrowser"))
+        // Must include all browsers from user's uploaded image
+        listOf(
+            "com.android.chrome",
+            "org.mozilla.firefox",
+            "org.mozilla.rocket",
+            "com.brave.browser",
+            "com.opera.browser",
+            "com.opera.mini.native",
+            "com.duckduckgo.mobile.android",
+            "com.vivaldi.browser",
+            "org.torproject.torbrowser",
+            "com.nationaledtech.spinbrowser",
+            "com.ecosia.android",
+            "com.hsv.freeadblockerbrowser",
+            "idm.internet.download.manager",
+            "idm.internet.download.manager.plus",
+            "com.instantbits.cast.webvideo"
+        ).forEach { pkg ->
+            assertTrue("Expected supported browser: $pkg", map.containsKey(pkg))
+        }
+        // Must EXCLUDE Yandex and unlisted browsers
+        assertFalse(map.containsKey("com.yandex.browser"))
+        assertFalse(map.containsKey("com.microsoft.emmx"))
+        assertFalse(map.containsKey("com.sec.android.app.sbrowser"))
+        assertFalse(map.containsKey("com.mi.globalbrowser"))
+        assertFalse(map.containsKey("com.chrome.beta"))
     }
 }

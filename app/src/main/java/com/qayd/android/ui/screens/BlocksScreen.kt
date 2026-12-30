@@ -1,8 +1,13 @@
 package com.qayd.android.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,15 +21,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -47,14 +54,22 @@ import com.qayd.android.core.model.ExceptionMode
 import com.qayd.android.core.model.KeywordMatchMode
 import com.qayd.android.core.model.KeywordRule
 import com.qayd.android.core.model.KeywordScopeMode
+import com.qayd.android.core.model.PendingChallenge
 import com.qayd.android.core.model.QaydConfig
 import com.qayd.android.ui.InstalledAppItem
+import com.qayd.android.ui.PendingMatcher
 import com.qayd.android.ui.components.GlassChip
 import com.qayd.android.ui.components.LiquidGlassCard
 import com.qayd.android.ui.components.LiquidSwitch
+import com.qayd.android.ui.components.PendingCancelBadge
 import com.qayd.android.ui.components.PillButton
 import com.qayd.android.ui.components.PillTone
+import com.qayd.android.ui.components.QaydCheckbox
+import com.qayd.android.ui.components.QaydGlassDialog
+import com.qayd.android.ui.components.QaydTextField
 import com.qayd.android.ui.components.SegmentedGlass
+import com.qayd.android.ui.components.liquidClickable
+import com.qayd.android.ui.components.qaydTabTransition
 import com.qayd.android.ui.theme.LocalQaydPalette
 import java.util.UUID
 
@@ -63,6 +78,7 @@ import java.util.UUID
 fun BlocksScreen(
     cfg: QaydConfig,
     apps: List<InstalledAppItem>,
+    pending: List<PendingChallenge>,
     onSaveKeywordRule: (KeywordRule) -> Unit,
     onToggleKeywordRule: (KeywordRule, Boolean) -> Unit,
     onDeleteKeywordRule: (KeywordRule) -> Unit,
@@ -75,241 +91,278 @@ fun BlocksScreen(
     onAddDomainEx: (DomainKeywordException) -> Unit,
     onRemoveDomainEx: (String) -> Unit,
     onAddAppEx: (AppKeywordException) -> Unit,
-    onRemoveAppEx: (String) -> Unit
+    onRemoveAppEx: (String) -> Unit,
+    onCancelChallenge: (String) -> Unit
 ) {
     val p = LocalQaydPalette.current
     var subTab by remember { mutableIntStateOf(0) }
+    var prevSubTab by remember { mutableIntStateOf(0) }
     var dialogKind by remember { mutableStateOf<String?>(null) }
     var editingRule by remember { mutableStateOf<KeywordRule?>(null) }
 
     fun labelForPkg(pkg: String): String =
         apps.firstOrNull { it.packageName == pkg }?.label ?: if (pkg == "com.android.settings") "الإعدادات" else pkg
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        item {
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
             Text("قواعد الكلمات والحظر الذكي", color = p.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
-            Text("محرك Aho-Corasick فوري يدعم كل التطبيقات والإعدادات، والجزء من الكلمة («كوكو» يحظر «لاكوكو»)، والتخصيص الدقيق.", color = p.textMuted, fontSize = 12.sp)
+            Text("محرك Aho-Corasick فوري يدعم كل التطبيقات والإعدادات، والجزء من الكلمة، والتخصيص الدقيق.", color = p.textMuted, fontSize = 12.sp)
             Spacer(Modifier.height(10.dp))
             SegmentedGlass(
                 items = listOf("قواعد الكلمات", "المواقع", "التطبيقات والمتصفحات"),
                 selectedIndex = subTab,
-                onSelect = { subTab = it }
+                onSelect = {
+                    prevSubTab = subTab
+                    subTab = it
+                }
             )
         }
 
-        when (subTab) {
-            0 -> {
-                // Unified KeywordRule cards
-                item {
-                    LiquidGlassCard(strong = true) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("قواعد الكلمات (${cfg.keywordRules.size})", color = p.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
-                                Text("تشديد القاعدة فوري، وإضعافها/حذفها يطلب إذن الشريك", color = p.textMuted, fontSize = 11.5.sp)
-                            }
-                            PillButton("+ قاعدة", onClick = {
-                                editingRule = null
-                                dialogKind = "rule"
-                            }, compact = true)
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        if (cfg.keywordRules.isEmpty()) {
-                            Text("لا توجد قواعد كلمات بعد. مثال: أضف «كوكو» بنوع «يحتوي» وفي «كل التطبيقات والإعدادات»، أو أضف كلمة في «الإعدادات فقط».", color = p.textMuted, fontSize = 12.5.sp)
-                        } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                cfg.keywordRules.forEach { rule ->
-                                    KeywordRuleCard(
-                                        rule = rule,
-                                        labelForPkg = ::labelForPkg,
-                                        onToggle = { onToggleKeywordRule(rule, it) },
-                                        onEdit = {
-                                            editingRule = rule
-                                            dialogKind = "rule"
-                                        },
-                                        onDelete = { onDeleteKeywordRule(rule) }
-                                    )
+        AnimatedContent(
+            targetState = subTab,
+            transitionSpec = { qaydTabTransition(targetState >= prevSubTab) },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            label = "blocks_subtab"
+        ) { activeTab ->
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                when (activeTab) {
+                    0 -> {
+                        item(key = "rules_card") {
+                            LiquidGlassCard(strong = true) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("قواعد الكلمات (${cfg.keywordRules.size})", color = p.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
+                                        Text("تشديد القاعدة فوري، وإضعافها/حذفها يطلب إذن الشريك", color = p.textMuted, fontSize = 11.5.sp)
+                                    }
+                                    PillButton("+ قاعدة", onClick = {
+                                        editingRule = null
+                                        dialogKind = "rule"
+                                    }, compact = true)
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                if (cfg.keywordRules.isEmpty()) {
+                                    Text("لا توجد قواعد كلمات بعد. مثال: أضف «كوكو» بنوع «يحتوي» وفي «كل التطبيقات والإعدادات».", color = p.textMuted, fontSize = 12.5.sp)
+                                } else {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        cfg.keywordRules.forEach { rule ->
+                                            val rulePending = PendingMatcher.findForRule(pending, rule.id)
+                                            KeywordRuleCard(
+                                                rule = rule,
+                                                pendingChallenge = rulePending,
+                                                labelForPkg = ::labelForPkg,
+                                                onToggle = { onToggleKeywordRule(rule, it) },
+                                                onEdit = {
+                                                    editingRule = rule
+                                                    dialogKind = "rule"
+                                                },
+                                                onDelete = { onDeleteKeywordRule(rule) },
+                                                onCancelPending = { rulePending?.let { onCancelChallenge(it.requestId) } }
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
 
-                // Quick Bulk Exemptions (All/multiple keywords on a trusted site or app)
-                item {
-                    LiquidGlassCard {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("استثناء شامل لموقع موثوق", color = p.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
-                                Text("مثال: استثناء كل الكلمات أو كلمات محددة في موقع تعليمي", color = p.textMuted, fontSize = 11.sp)
-                            }
-                            PillButton("+ موقع", onClick = { dialogKind = "dom_ex" }, tone = PillTone.SOFT, compact = true)
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        if (cfg.domainExceptions.isEmpty()) {
-                            Text("لا توجد استثناءات مواقع شاملة.", color = p.textMuted, fontSize = 12.sp)
-                        } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                cfg.domainExceptions.forEach { ex ->
-                                    val desc = if (ex.mode == ExceptionMode.EXEMPT_ALL_KEYWORDS) "استثناء كل الكلمات"
-                                    else "كلمات: ${ex.keywords.joinToString("، ")}"
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(p.chipBg)
-                                            .border(1.dp, p.glassBorderSoft, RoundedCornerShape(14.dp))
-                                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(ex.domain, color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                            Text(desc, color = p.textMuted, fontSize = 11.5.sp)
+                        item(key = "dom_ex_card") {
+                            LiquidGlassCard {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("استثناء شامل لموقع موثوق", color = p.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
+                                        Text("مثال: استثناء كل الكلمات أو كلمات محددة في موقع تعليمي", color = p.textMuted, fontSize = 11.sp)
+                                    }
+                                    PillButton("+ موقع", onClick = { dialogKind = "dom_ex" }, tone = PillTone.SOFT, compact = true)
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                if (cfg.domainExceptions.isEmpty()) {
+                                    Text("لا توجد استثناءات مواقع شاملة.", color = p.textMuted, fontSize = 12.sp)
+                                } else {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        cfg.domainExceptions.forEach { ex ->
+                                            val desc = if (ex.mode == ExceptionMode.EXEMPT_ALL_KEYWORDS) "استثناء كل الكلمات"
+                                            else "كلمات: ${ex.keywords.joinToString("، ")}"
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(p.chipBg)
+                                                    .border(1.dp, p.glassBorderSoft, RoundedCornerShape(14.dp))
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(ex.domain, color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                                    Text(desc, color = p.textMuted, fontSize = 11.5.sp)
+                                                }
+                                                TextButton(onClick = { onRemoveDomainEx(ex.domain) }) {
+                                                    Text("حذف", color = p.danger, fontSize = 12.sp)
+                                                }
+                                            }
                                         }
-                                        TextButton(onClick = { onRemoveDomainEx(ex.domain) }) {
-                                            Text("حذف", color = p.danger, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+
+                        item(key = "app_ex_card") {
+                            LiquidGlassCard {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("استثناء شامل لتطبيق موثوق", color = p.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
+                                        Text("تُعفى كلمات محددة أو كل الكلمات داخل التطبيق", color = p.textMuted, fontSize = 11.sp)
+                                    }
+                                    PillButton("+ تطبيق", onClick = { dialogKind = "app_ex" }, tone = PillTone.SOFT, compact = true)
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                if (cfg.appExceptions.isEmpty()) {
+                                    Text("لا توجد استثناءات تطبيقات شاملة.", color = p.textMuted, fontSize = 12.sp)
+                                } else {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        cfg.appExceptions.forEach { ex ->
+                                            val desc = if (ex.mode == ExceptionMode.EXEMPT_ALL_KEYWORDS) "استثناء كل الكلمات"
+                                            else "كلمات: ${ex.keywords.joinToString("، ")}"
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(p.chipBg)
+                                                    .border(1.dp, p.glassBorderSoft, RoundedCornerShape(14.dp))
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(ex.label.ifBlank { ex.packageName }, color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                                    Text(desc, color = p.textMuted, fontSize = 11.5.sp)
+                                                }
+                                                TextButton(onClick = { onRemoveAppEx(ex.packageName) }) {
+                                                    Text("حذف", color = p.danger, fontSize = 12.sp)
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                item {
-                    LiquidGlassCard {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("استثناء شامل لتطبيق موثوق", color = p.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
-                                Text("تُعفى كلمات محددة أو كل الكلمات داخل التطبيق", color = p.textMuted, fontSize = 11.sp)
-                            }
-                            PillButton("+ تطبيق", onClick = { dialogKind = "app_ex" }, tone = PillTone.SOFT, compact = true)
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        if (cfg.appExceptions.isEmpty()) {
-                            Text("لا توجد استثناءات تطبيقات شاملة.", color = p.textMuted, fontSize = 12.sp)
-                        } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                cfg.appExceptions.forEach { ex ->
-                                    val desc = if (ex.mode == ExceptionMode.EXEMPT_ALL_KEYWORDS) "استثناء كل الكلمات"
-                                    else "كلمات: ${ex.keywords.joinToString("، ")}"
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(p.chipBg)
-                                            .border(1.dp, p.glassBorderSoft, RoundedCornerShape(14.dp))
-                                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(ex.label.ifBlank { ex.packageName }, color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                            Text(desc, color = p.textMuted, fontSize = 11.5.sp)
-                                        }
-                                        TextButton(onClick = { onRemoveAppEx(ex.packageName) }) {
-                                            Text("حذف", color = p.danger, fontSize = 12.sp)
+
+                    1 -> {
+                        item(key = "blocked_domains") {
+                            LiquidGlassCard(strong = true) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("المواقع المحظورة المخصصة (${cfg.blockedDomains.size})", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                        Text("تُضاف فوق قاعدة المواقع الإباحية التلقائية داخل جميع المتصفحات المدعومة", color = p.textMuted, fontSize = 11.5.sp)
+                                    }
+                                    PillButton("+ موقع", onClick = { dialogKind = "domain" }, compact = true)
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                if (cfg.blockedDomains.isEmpty()) {
+                                    Text("لا توجد مواقع مخصصة بعد.", color = p.textMuted, fontSize = 12.5.sp)
+                                } else {
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        cfg.blockedDomains.forEach { dom ->
+                                            val ch = PendingMatcher.findForDomain(pending, dom)
+                                            GlassChip(
+                                                label = dom,
+                                                pendingLabel = ch?.let { "طلب حذف معلّق" },
+                                                onCancelPending = ch?.let { { onCancelChallenge(it.requestId) } },
+                                                onRemove = { onRemoveDomain(dom) }
+                                            )
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-            }
-            1 -> {
-                item {
-                    LiquidGlassCard {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("المواقع المحظورة المخصصة", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                                Text("تُضاف فوق قاعدة المواقع الإباحية التلقائية داخل المتصفحات", color = p.textMuted, fontSize = 11.5.sp)
+
+                    else -> {
+                        item(key = "blocked_apps") {
+                            LiquidGlassCard(strong = true) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("التطبيقات المشتّتة المحظورة (${cfg.blockedApps.size})", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                        Text("يُمنع فتحها تماماً (وتُضاف التطبيقات الجديدة تلقائياً عند التفعيل)", color = p.textMuted, fontSize = 11.5.sp)
+                                    }
+                                    PillButton("+ تطبيق", onClick = { dialogKind = "block_app" }, compact = true)
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                if (cfg.blockedApps.isEmpty()) {
+                                    Text("لا توجد تطبيقات محظورة بعد.", color = p.textMuted, fontSize = 12.5.sp)
+                                } else {
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        cfg.blockedApps.forEach { pkg ->
+                                            val ch = PendingMatcher.findForApp(pending, pkg)
+                                            GlassChip(
+                                                label = labelForPkg(pkg),
+                                                pendingLabel = ch?.let { "طلب حذف معلّق" },
+                                                onCancelPending = ch?.let { { onCancelChallenge(it.requestId) } },
+                                                onRemove = { onRemoveApp(pkg) }
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                            PillButton("+ موقع", onClick = { dialogKind = "domain" }, compact = true)
                         }
-                        Spacer(Modifier.height(10.dp))
-                        if (cfg.blockedDomains.isEmpty()) {
-                            Text("لا توجد مواقع مخصصة بعد.", color = p.textMuted, fontSize = 12.5.sp)
-                        } else {
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                cfg.blockedDomains.forEach { dom ->
-                                    GlassChip(label = dom, onRemove = { onRemoveDomain(dom) })
+                        item(key = "allowed_browsers") {
+                            LiquidGlassCard {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("المتصفحات المسموح بها (${cfg.allowedBrowsers.size})", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                        Text("المتصفحات المدعومة رسمياً فقط — يُحجب أي متصفح آخر عند تفعيل الحماية", color = p.textMuted, fontSize = 11.5.sp)
+                                    }
+                                    PillButton("+ متصفح", onClick = { dialogKind = "browser" }, tone = PillTone.SOFT, compact = true)
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    cfg.allowedBrowsers.forEach { pkg ->
+                                        val name = DomainRules.SUPPORTED_BROWSER_MAP[pkg]?.displayName ?: pkg
+                                        val ch = PendingMatcher.findForBrowser(pending, pkg)
+                                        GlassChip(
+                                            label = name,
+                                            accent = p.accentSky,
+                                            pendingLabel = ch?.let { "طلب حذف معلّق" },
+                                            onCancelPending = ch?.let { { onCancelChallenge(it.requestId) } },
+                                            onRemove = { onRemoveBrowser(pkg) }
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            else -> {
-                item {
-                    LiquidGlassCard {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("التطبيقات المشتّتة المحظورة", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                                Text("يُمنع فتحها تماماً (وتُضاف التطبيقات الجديدة تلقائياً عند التفعيل)", color = p.textMuted, fontSize = 11.5.sp)
-                            }
-                            PillButton("+ تطبيق", onClick = { dialogKind = "block_app" }, compact = true)
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        if (cfg.blockedApps.isEmpty()) {
-                            Text("لا توجد تطبيقات محظورة بعد.", color = p.textMuted, fontSize = 12.5.sp)
-                        } else {
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                cfg.blockedApps.forEach { pkg ->
-                                    GlassChip(label = labelForPkg(pkg), onRemove = { onRemoveApp(pkg) })
-                                }
-                            }
-                        }
-                    }
-                }
-                item {
-                    LiquidGlassCard {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("المتصفحات المسموح بها", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                                Text("أي متصفح آخر يُحجب عند تفعيل منع المتصفحات غير المدعومة", color = p.textMuted, fontSize = 11.5.sp)
-                            }
-                            PillButton("+ متصفح", onClick = { dialogKind = "browser" }, tone = PillTone.SOFT, compact = true)
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            cfg.allowedBrowsers.forEach { pkg ->
-                                val name = DomainRules.SUPPORTED_BROWSER_MAP[pkg]?.displayName ?: pkg
-                                GlassChip(label = name, accent = p.accentSky, onRemove = { onRemoveBrowser(pkg) })
-                            }
-                        }
-                    }
-                }
+                item(key = "blocks_spacer") { Spacer(Modifier.height(12.dp)) }
             }
         }
-        item { Spacer(Modifier.height(12.dp)) }
     }
 
     when (dialogKind) {
@@ -325,7 +378,8 @@ fun BlocksScreen(
         )
         "domain" -> SingleInputDialog(
             title = "حظر موقع مخصص",
-            label = "مثال: reddit.com",
+            label = "اسم النطاق",
+            placeholder = "reddit.com",
             onDismiss = { dialogKind = null },
             onConfirm = { onAddDomain(it); dialogKind = null }
         )
@@ -359,18 +413,20 @@ fun BlocksScreen(
 @Composable
 private fun KeywordRuleCard(
     rule: KeywordRule,
+    pendingChallenge: PendingChallenge?,
     labelForPkg: (String) -> String,
     onToggle: (Boolean) -> Unit,
     onEdit: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onCancelPending: () -> Unit
 ) {
     val p = LocalQaydPalette.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(18.dp))
             .background(p.chipBg)
-            .border(1.dp, p.glassBorderSoft, RoundedCornerShape(16.dp))
+            .border(1.dp, if (pendingChallenge != null) p.amber.copy(alpha = 0.45f) else p.glassBorderSoft, RoundedCornerShape(18.dp))
             .padding(12.dp)
     ) {
         Row(
@@ -386,6 +442,20 @@ private fun KeywordRuleCard(
                 modifier = Modifier.weight(1f)
             )
             LiquidSwitch(checked = rule.enabled, onCheckedChange = onToggle)
+        }
+        AnimatedVisibility(
+            visible = pendingChallenge != null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            pendingChallenge?.let { ch ->
+                Box(modifier = Modifier.padding(top = 6.dp)) {
+                    PendingCancelBadge(
+                        label = PendingMatcher.badgeLabel(ch),
+                        onCancel = onCancelPending
+                    )
+                }
+            }
         }
         Spacer(Modifier.height(6.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -413,8 +483,8 @@ private fun KeywordRuleCard(
         }
         Spacer(Modifier.height(4.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            TextButton(onClick = onEdit) { Text("تعديل", color = p.accentSky, fontSize = 12.sp) }
-            TextButton(onClick = onDelete) { Text("حذف", color = p.danger, fontSize = 12.sp) }
+            TextButton(onClick = onEdit) { Text("تعديل", color = p.accentSky, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+            TextButton(onClick = onDelete) { Text("حذف", color = p.danger, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
         }
     }
 }
@@ -450,141 +520,153 @@ private fun KeywordRuleEditorDialog(
     var exemptDomainsText by remember { mutableStateOf(initial?.exemptDomains?.joinToString(", ").orEmpty()) }
     var appFilter by remember { mutableStateOf("") }
 
+    // ALL matching apps displayed (NO .take(40) cap!), sorted Arabic first!
     val filteredApps = remember(apps, appFilter) {
         val q = appFilter.trim()
-        if (q.isEmpty()) apps.take(40)
-        else apps.filter { it.label.contains(q, true) || it.packageName.contains(q, true) }.take(40)
+        if (q.isEmpty()) apps
+        else apps.filter { it.label.contains(q, true) || it.packageName.contains(q, true) }
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = if (p.isDark) Color(0xFF0E172A) else Color(0xFFF6F9FE),
-        titleContentColor = p.textPrimary,
-        textContentColor = p.textSecondary,
-        title = {
-            Text(
-                if (initial == null) "إضافة قاعدة كلمة ذكية" else "تعديل قاعدة الكلمة",
-                fontWeight = FontWeight.Bold
-            )
-        },
-        text = {
-            Column(
-                modifier = Modifier.heightIn(max = 500.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedTextField(
-                    value = keyword,
-                    onValueChange = { keyword = it },
-                    label = { Text("الكلمة أو العبارة (مثال: كوكو)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Text("1) طريقة المطابقة:", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ChoiceChip("يحتوي (يلتقط «لاكوكو»)", matchMode == KeywordMatchMode.CONTAINS, p.accentEmerald) {
-                        matchMode = KeywordMatchMode.CONTAINS
-                    }
-                    ChoiceChip("كلمة كاملة فقط", matchMode == KeywordMatchMode.WHOLE_WORD, p.accentSky) {
-                        matchMode = KeywordMatchMode.WHOLE_WORD
-                    }
-                }
-
-                Text("2) أين تُطبق القاعدة:", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ChoiceChip("كل التطبيقات والإعدادات", scopeMode == KeywordScopeMode.EVERYWHERE, p.accentViolet) {
-                        scopeMode = KeywordScopeMode.EVERYWHERE
-                    }
-                    ChoiceChip("تطبيقات محددة فقط", scopeMode == KeywordScopeMode.ONLY_IN_APPS, p.accentSky) {
-                        scopeMode = KeywordScopeMode.ONLY_IN_APPS
-                    }
-                    ChoiceChip("مواقع محددة فقط", scopeMode == KeywordScopeMode.ONLY_IN_DOMAINS, p.accentSky) {
-                        scopeMode = KeywordScopeMode.ONLY_IN_DOMAINS
-                    }
-                }
-
-                if (scopeMode == KeywordScopeMode.ONLY_IN_APPS) {
-                    Text("اختر التطبيقات التي تُحظر فيها الكلمة فقط:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    OutlinedTextField(value = appFilter, onValueChange = { appFilter = it }, label = { Text("بحث عن تطبيق") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    filteredApps.forEach { app ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth().clickable {
-                                targetApps = if (app.packageName in targetApps) targetApps - app.packageName else targetApps + app.packageName
-                            }
-                        ) {
-                            Checkbox(
-                                checked = app.packageName in targetApps,
-                                onCheckedChange = {
-                                    targetApps = if (it) targetApps + app.packageName else targetApps - app.packageName
-                                }
+    QaydGlassDialog(
+        title = if (initial == null) "إضافة قاعدة كلمة ذكية" else "تعديل قاعدة الكلمة",
+        onDismiss = onDismiss,
+        maxContentHeight = 540.dp,
+        footer = {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                PillButton("إلغاء", onClick = onDismiss, tone = PillTone.SOFT, modifier = Modifier.weight(1f))
+                PillButton(
+                    text = "حفظ القاعدة",
+                    onClick = {
+                        val tDomains = targetDomainsText.split(',', '،').map { DomainRules.normalizeHost(it) }.filter { it.contains('.') }
+                        val eDomains = exemptDomainsText.split(',', '،').map { DomainRules.normalizeHost(it) }.filter { it.contains('.') }
+                        onSave(
+                            KeywordRule(
+                                id = initial?.id ?: UUID.randomUUID().toString(),
+                                keyword = keyword.trim(),
+                                matchMode = matchMode,
+                                scopeMode = scopeMode,
+                                targetApps = targetApps.toList(),
+                                targetDomains = tDomains,
+                                exemptApps = exemptApps.toList(),
+                                exemptDomains = eDomains,
+                                enabled = initial?.enabled ?: true
                             )
-                            Text(app.label, fontSize = 12.5.sp)
-                        }
-                    }
-                }
-
-                if (scopeMode == KeywordScopeMode.ONLY_IN_DOMAINS) {
-                    OutlinedTextField(
-                        value = targetDomainsText,
-                        onValueChange = { targetDomainsText = it },
-                        label = { Text("النطاقات المستهدفة (مفصولة بفاصلة)") },
-                        placeholder = { Text("youtube.com, reddit.com") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                if (scopeMode != KeywordScopeMode.ONLY_IN_APPS) {
-                    Text("3) استثناء تطبيقات من هذه الكلمة (اختياري):", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                    OutlinedTextField(value = appFilter, onValueChange = { appFilter = it }, label = { Text("ابحث لاستثناء تطبيق") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    filteredApps.take(12).forEach { app ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth().clickable {
-                                exemptApps = if (app.packageName in exemptApps) exemptApps - app.packageName else exemptApps + app.packageName
-                            }
-                        ) {
-                            Checkbox(
-                                checked = app.packageName in exemptApps,
-                                onCheckedChange = {
-                                    exemptApps = if (it) exemptApps + app.packageName else exemptApps - app.packageName
-                                }
-                            )
-                            Text(app.label, fontSize = 12.5.sp)
-                        }
-                    }
-                }
-
-                OutlinedTextField(
-                    value = exemptDomainsText,
-                    onValueChange = { exemptDomainsText = it },
-                    label = { Text("استثناء مواقع من هذه الكلمة (اختياري)") },
-                    placeholder = { Text("docs.example.com, wikipedia.org") },
-                    modifier = Modifier.fillMaxWidth()
+                        )
+                    },
+                    modifier = Modifier.weight(1.4f)
                 )
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val tDomains = targetDomainsText.split(',', '،').map { DomainRules.normalizeHost(it) }.filter { it.contains('.') }
-                val eDomains = exemptDomainsText.split(',', '،').map { DomainRules.normalizeHost(it) }.filter { it.contains('.') }
-                onSave(
-                    KeywordRule(
-                        id = initial?.id ?: UUID.randomUUID().toString(),
-                        keyword = keyword.trim(),
-                        matchMode = matchMode,
-                        scopeMode = scopeMode,
-                        targetApps = targetApps.toList(),
-                        targetDomains = tDomains,
-                        exemptApps = exemptApps.toList(),
-                        exemptDomains = eDomains,
-                        enabled = initial?.enabled ?: true
-                    )
+        }
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(11.dp)
+        ) {
+            QaydTextField(
+                value = keyword,
+                onValueChange = { keyword = it },
+                label = "الكلمة أو العبارة (مثال: كوكو)",
+                leadingIcon = Icons.Rounded.TextFields
+            )
+
+            Text("1) طريقة المطابقة:", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                ChoiceChip("يحتوي (يلتقط «لاكوكو»)", matchMode == KeywordMatchMode.CONTAINS, p.accentEmerald) {
+                    matchMode = KeywordMatchMode.CONTAINS
+                }
+                ChoiceChip("كلمة كاملة فقط", matchMode == KeywordMatchMode.WHOLE_WORD, p.accentSky) {
+                    matchMode = KeywordMatchMode.WHOLE_WORD
+                }
+            }
+
+            Text("2) أين تُطبق القاعدة:", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                ChoiceChip("كل التطبيقات والإعدادات", scopeMode == KeywordScopeMode.EVERYWHERE, p.accentViolet) {
+                    scopeMode = KeywordScopeMode.EVERYWHERE
+                }
+                ChoiceChip("تطبيقات محددة فقط", scopeMode == KeywordScopeMode.ONLY_IN_APPS, p.accentSky) {
+                    scopeMode = KeywordScopeMode.ONLY_IN_APPS
+                }
+                ChoiceChip("مواقع محددة فقط", scopeMode == KeywordScopeMode.ONLY_IN_DOMAINS, p.accentSky) {
+                    scopeMode = KeywordScopeMode.ONLY_IN_DOMAINS
+                }
+            }
+
+            if (scopeMode == KeywordScopeMode.ONLY_IN_APPS) {
+                Text("اختر التطبيقات (${targetApps.size} / ${apps.size}):", color = p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                QaydTextField(value = appFilter, onValueChange = { appFilter = it }, label = "ابحث عن تطبيق", leadingIcon = Icons.Rounded.Search)
+                ScrollableAppChecklist(
+                    apps = filteredApps,
+                    selectedPackages = targetApps,
+                    onToggle = { pkg -> targetApps = if (pkg in targetApps) targetApps - pkg else targetApps + pkg }
                 )
-            }) { Text("حفظ القاعدة", fontWeight = FontWeight.Bold) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
-    )
+            }
+
+            if (scopeMode == KeywordScopeMode.ONLY_IN_DOMAINS) {
+                QaydTextField(
+                    value = targetDomainsText,
+                    onValueChange = { targetDomainsText = it },
+                    label = "النطاقات المستهدفة (مفصولة بفاصلة)",
+                    placeholder = "youtube.com, reddit.com",
+                    leadingIcon = Icons.Rounded.Public,
+                    singleLine = false
+                )
+            }
+
+            if (scopeMode != KeywordScopeMode.ONLY_IN_APPS) {
+                Text("3) استثناء تطبيقات من هذه الكلمة (اختياري):", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                QaydTextField(value = appFilter, onValueChange = { appFilter = it }, label = "ابحث لاستثناء تطبيق", leadingIcon = Icons.Rounded.Search)
+                ScrollableAppChecklist(
+                    apps = filteredApps,
+                    selectedPackages = exemptApps,
+                    onToggle = { pkg -> exemptApps = if (pkg in exemptApps) exemptApps - pkg else exemptApps + pkg }
+                )
+            }
+
+            QaydTextField(
+                value = exemptDomainsText,
+                onValueChange = { exemptDomainsText = it },
+                label = "استثناء مواقع من هذه الكلمة (اختياري)",
+                placeholder = "docs.example.com, wikipedia.org",
+                leadingIcon = Icons.Rounded.Public,
+                singleLine = false
+            )
+        }
+    }
+}
+
+@Composable
+private fun ScrollableAppChecklist(
+    apps: List<InstalledAppItem>,
+    selectedPackages: Set<String>,
+    onToggle: (String) -> Unit
+) {
+    val p = LocalQaydPalette.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 100.dp, max = 200.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (p.isDark) Color(0x44080E1C) else Color(0x77FFFFFF))
+            .border(1.dp, p.glassBorderSoft, RoundedCornerShape(16.dp))
+    ) {
+        LazyColumn(modifier = Modifier.fillMaxWidth().height(190.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
+            items(apps, key = { it.packageName }) { app ->
+                val checked = app.packageName in selectedPackages
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidClickable(pressedScale = 0.985f) { onToggle(app.packageName) }
+                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                ) {
+                    QaydCheckbox(checked = checked, onCheckedChange = { onToggle(app.packageName) })
+                    Spacer(Modifier.width(10.dp))
+                    Text(app.label, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = if (checked) FontWeight.Bold else FontWeight.Medium)
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -595,8 +677,8 @@ private fun ChoiceChip(label: String, selected: Boolean, color: Color, onClick: 
             .clip(CircleShape)
             .background(if (selected) color else if (p.isDark) Color(0x26FFFFFF) else Color(0x140F172A))
             .border(1.dp, if (selected) Color.Transparent else if (p.isDark) Color(0x40FFFFFF) else Color(0x260F172A), CircleShape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .liquidClickable(pressedScale = 0.92f, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 6.dp)
     ) {
         Text(
             text = label,
@@ -611,25 +693,30 @@ private fun ChoiceChip(label: String, selected: Boolean, color: Color, onClick: 
 private fun SingleInputDialog(
     title: String,
     label: String,
+    placeholder: String? = null,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
     var txt by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title, fontWeight = FontWeight.Bold) },
-        text = {
-            OutlinedTextField(
-                value = txt,
-                onValueChange = { txt = it },
-                label = { Text(label) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-        },
-        confirmButton = { TextButton(onClick = { onConfirm(txt) }) { Text("إضافة") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
-    )
+    QaydGlassDialog(
+        title = title,
+        onDismiss = onDismiss,
+        footer = {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                PillButton("إلغاء", onClick = onDismiss, tone = PillTone.SOFT, modifier = Modifier.weight(1f))
+                PillButton("إضافة", onClick = { onConfirm(txt) }, modifier = Modifier.weight(1.2f))
+            }
+        }
+    ) {
+        QaydTextField(
+            value = txt,
+            onValueChange = { txt = it },
+            label = label,
+            placeholder = placeholder,
+            forceLtr = true,
+            leadingIcon = Icons.Rounded.Public
+        )
+    }
 }
 
 @Composable
@@ -637,35 +724,45 @@ private fun DomainExceptionDialog(
     onDismiss: () -> Unit,
     onConfirm: (DomainKeywordException) -> Unit
 ) {
+    val p = LocalQaydPalette.current
     var domain by remember { mutableStateOf("") }
     var exemptAll by remember { mutableStateOf(false) }
     var keywords by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("استثناء شامل لموقع موثوق", fontWeight = FontWeight.Bold) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = domain, onValueChange = { domain = it }, label = { Text("النطاق (مثال: stackoverflow.com)") }, singleLine = true)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = exemptAll, onCheckedChange = { exemptAll = it })
-                    Text("استثناء جميع الكلمات في هذا الموقع", fontSize = 12.5.sp)
-                }
-                if (!exemptAll) {
-                    OutlinedTextField(value = keywords, onValueChange = { keywords = it }, label = { Text("الكلمات المستثناة (مفصولة بفاصلة)") })
-                }
+    QaydGlassDialog(
+        title = "استثناء شامل لموقع موثوق",
+        onDismiss = onDismiss,
+        footer = {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                PillButton("إلغاء", onClick = onDismiss, tone = PillTone.SOFT, modifier = Modifier.weight(1f))
+                PillButton(
+                    text = "حفظ / طلب إذن",
+                    onClick = {
+                        val norm = DomainRules.normalizeHost(domain)
+                        if (norm.contains('.')) {
+                            val kws = keywords.split(',', '،').map { it.trim() }.filter { it.isNotEmpty() }
+                            onConfirm(DomainKeywordException(norm, if (exemptAll) ExceptionMode.EXEMPT_ALL_KEYWORDS else ExceptionMode.EXEMPT_SPECIFIC_KEYWORDS, kws))
+                        }
+                    },
+                    modifier = Modifier.weight(1.4f)
+                )
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val norm = DomainRules.normalizeHost(domain)
-                if (norm.contains('.')) {
-                    val kws = keywords.split(',', '،').map { it.trim() }.filter { it.isNotEmpty() }
-                    onConfirm(DomainKeywordException(norm, if (exemptAll) ExceptionMode.EXEMPT_ALL_KEYWORDS else ExceptionMode.EXEMPT_SPECIFIC_KEYWORDS, kws))
-                }
-            }) { Text("حفظ / طلب إذن") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
-    )
+        }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            QaydTextField(value = domain, onValueChange = { domain = it }, label = "النطاق (مثال: stackoverflow.com)", leadingIcon = Icons.Rounded.Public)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().liquidClickable(pressedScale = 0.985f) { exemptAll = !exemptAll }
+            ) {
+                QaydCheckbox(checked = exemptAll, onCheckedChange = { exemptAll = it })
+                Spacer(Modifier.width(10.dp))
+                Text("استثناء جميع الكلمات في هذا الموقع", color = p.textPrimary, fontSize = 12.5.sp)
+            }
+            AnimatedVisibility(visible = !exemptAll) {
+                QaydTextField(value = keywords, onValueChange = { keywords = it }, label = "الكلمات المستثناة (مفصولة بفاصلة)", singleLine = false)
+            }
+        }
+    }
 }
 
 @Composable
@@ -674,54 +771,77 @@ private fun AppExceptionDialog(
     onDismiss: () -> Unit,
     onConfirm: (AppKeywordException) -> Unit
 ) {
+    val p = LocalQaydPalette.current
     var picked by remember { mutableStateOf(apps.firstOrNull()) }
     var exemptAll by remember { mutableStateOf(false) }
     var keywords by remember { mutableStateOf("") }
     var search by remember { mutableStateOf("") }
+    // ALL apps shown (NO .take(25) cap!), Arabic first!
     val filtered = remember(apps, search) {
-        if (search.isBlank()) apps.take(25)
-        else apps.filter { it.label.contains(search, true) || it.packageName.contains(search, true) }.take(25)
+        if (search.isBlank()) apps
+        else apps.filter { it.label.contains(search, true) || it.packageName.contains(search, true) }
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("استثناء شامل لتطبيق موثوق", fontWeight = FontWeight.Bold) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = search, onValueChange = { search = it }, label = { Text("ابحث عن التطبيق") }, singleLine = true)
-                LazyColumn(modifier = Modifier.heightIn(max = 150.dp)) {
-                    items(filtered) { item ->
+    QaydGlassDialog(
+        title = "استثناء شامل لتطبيق موثوق",
+        onDismiss = onDismiss,
+        maxContentHeight = 520.dp,
+        footer = {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                PillButton("إلغاء", onClick = onDismiss, tone = PillTone.SOFT, modifier = Modifier.weight(1f))
+                PillButton(
+                    text = "حفظ / طلب إذن",
+                    onClick = {
+                        picked?.let { app ->
+                            val kws = keywords.split(',', '،').map { it.trim() }.filter { it.isNotEmpty() }
+                            onConfirm(AppKeywordException(app.packageName, app.label, if (exemptAll) ExceptionMode.EXEMPT_ALL_KEYWORDS else ExceptionMode.EXEMPT_SPECIFIC_KEYWORDS, kws))
+                        }
+                    },
+                    modifier = Modifier.weight(1.4f)
+                )
+            }
+        }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            QaydTextField(value = search, onValueChange = { search = it }, label = "ابحث بين جميع التطبيقات (${apps.size})", leadingIcon = Icons.Rounded.Search)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(190.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(if (p.isDark) Color(0x44080E1C) else Color(0x77FFFFFF))
+                    .border(1.dp, p.glassBorderSoft, RoundedCornerShape(16.dp))
+            ) {
+                LazyColumn(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 4.dp)) {
+                    items(filtered, key = { it.packageName }) { item ->
+                        val isPicked = picked?.packageName == item.packageName
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { picked = item }
-                                .padding(vertical = 6.dp, horizontal = 4.dp),
+                                .liquidClickable(pressedScale = 0.985f) { picked = item }
+                                .padding(vertical = 7.dp, horizontal = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Checkbox(checked = picked?.packageName == item.packageName, onCheckedChange = { picked = item })
-                            Text(item.label, fontSize = 13.sp)
+                            QaydCheckbox(checked = isPicked, onCheckedChange = { picked = item })
+                            Spacer(Modifier.width(10.dp))
+                            Text(item.label, color = p.textPrimary, fontSize = 13.sp, fontWeight = if (isPicked) FontWeight.Bold else FontWeight.Medium)
                         }
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = exemptAll, onCheckedChange = { exemptAll = it })
-                    Text("استثناء جميع الكلمات داخل التطبيق", fontSize = 12.5.sp)
-                }
-                if (!exemptAll) {
-                    OutlinedTextField(value = keywords, onValueChange = { keywords = it }, label = { Text("الكلمات المستثناة (مفصولة بفاصلة)") })
-                }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                picked?.let { app ->
-                    val kws = keywords.split(',', '،').map { it.trim() }.filter { it.isNotEmpty() }
-                    onConfirm(AppKeywordException(app.packageName, app.label, if (exemptAll) ExceptionMode.EXEMPT_ALL_KEYWORDS else ExceptionMode.EXEMPT_SPECIFIC_KEYWORDS, kws))
-                }
-            }) { Text("حفظ / طلب إذن") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
-    )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().liquidClickable(pressedScale = 0.985f) { exemptAll = !exemptAll }
+            ) {
+                QaydCheckbox(checked = exemptAll, onCheckedChange = { exemptAll = it })
+                Spacer(Modifier.width(10.dp))
+                Text("استثناء جميع الكلمات داخل التطبيق", color = p.textPrimary, fontSize = 12.5.sp)
+            }
+            AnimatedVisibility(visible = !exemptAll) {
+                QaydTextField(value = keywords, onValueChange = { keywords = it }, label = "الكلمات المستثناة (مفصولة بفاصلة)", singleLine = false)
+            }
+        }
+    }
 }
 
 @Composable
@@ -731,33 +851,53 @@ private fun AppPickerDialog(
     onDismiss: () -> Unit,
     onPick: (InstalledAppItem) -> Unit
 ) {
+    val p = LocalQaydPalette.current
     var search by remember { mutableStateOf("") }
     val filtered = remember(apps, search) {
         if (search.isBlank()) apps else apps.filter { it.label.contains(search, true) || it.packageName.contains(search, true) }
     }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title, fontWeight = FontWeight.Bold) },
-        text = {
-            Column {
-                OutlinedTextField(value = search, onValueChange = { search = it }, label = { Text("بحث") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(8.dp))
-                LazyColumn(modifier = Modifier.heightIn(max = 260.dp)) {
-                    items(filtered) { item ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onPick(item) }
-                                .padding(vertical = 10.dp, horizontal = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(item.label, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+    QaydGlassDialog(
+        title = title,
+        onDismiss = onDismiss,
+        maxContentHeight = 460.dp,
+        footer = {
+            PillButton("إغلاق", onClick = onDismiss, tone = PillTone.SOFT, modifier = Modifier.fillMaxWidth())
+        }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            QaydTextField(value = search, onValueChange = { search = it }, label = "بحث (${apps.size})", leadingIcon = Icons.Rounded.Search)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(290.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(if (p.isDark) Color(0x44080E1C) else Color(0x77FFFFFF))
+                    .border(1.dp, p.glassBorderSoft, RoundedCornerShape(16.dp))
+            ) {
+                if (filtered.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("لا توجد عناصر متاحة.", color = p.textMuted, fontSize = 12.5.sp)
+                    }
+                } else {
+                    LazyColumn(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 4.dp)) {
+                        items(filtered, key = { it.packageName }) { item ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .liquidClickable(pressedScale = 0.98f) { onPick(item) }
+                                    .padding(vertical = 11.dp, horizontal = 14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(item.label, color = p.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(item.packageName, color = p.textMuted, fontSize = 10.sp)
+                                }
+                            }
                         }
                     }
                 }
             }
-        },
-        confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text("إغلاق") } }
-    )
+        }
+    }
 }
