@@ -317,10 +317,18 @@ fun HomeScreen(
                 DividerSoft()
                 QaydToggleRow(
                     title = "منع المتصفحات غير المدعومة",
-                    subtitle = "يسمح فقط بالمتصفحات الخاضعة لمراقبة قَيد (${DomainRules.SUPPORTED_BROWSERS.size} متصفحاً مدعوماً)",
+                    subtitle = "يسمح فقط بالمتصفحات المستقلة الخاضعة لمراقبة قيد (${DomainRules.SUPPORTED_BROWSERS.size} متصفحاً مدعوماً)",
                     checked = cfg.blockUnsupportedBrowsers,
                     onCheckedChange = { onToggle("blockUnsupportedBrowsers", it, "منع المتصفحات غير المدعومة") },
                     pendingContent = pendingSlot("blockUnsupportedBrowsers")
+                )
+                DividerSoft()
+                QaydToggleRow(
+                    title = "حظر المتصفحات الداخلية",
+                    subtitle = "صارم: يحظر التبويبات المخصّصة (Custom Tabs) حتى داخل Chrome وDuckDuckGo وFirefox، وأي WebView يملأ الشاشة داخل التطبيقات مثل تيليجرام وتابي وإنستجرام",
+                    checked = cfg.blockInAppBrowsers,
+                    onCheckedChange = { onToggle("blockInAppBrowsers", it, "حظر المتصفحات الداخلية") },
+                    pendingContent = pendingSlot("blockInAppBrowsers")
                 )
                 DividerSoft()
                 QaydToggleRow(

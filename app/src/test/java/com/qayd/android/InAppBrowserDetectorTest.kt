@@ -7,150 +7,233 @@ import org.junit.Test
 
 class InAppBrowserDetectorTest {
 
+    // ---------- 1. Custom Tabs inside SUPPORTED browsers ----------
+
     @Test
-    fun blocksTelegramInternalBrowserWithDomainHeader() {
+    fun blocksChromeCustomTabByActivityOrToolbarWithoutBlockingStandaloneChrome() {
         assertTrue(
-            InAppBrowserDetector.isUnsupportedInAppBrowser(
-                packageName = "org.telegram.messenger",
-                activityClass = "org.telegram.ui.LaunchActivity",
-                hasWebView = true,
-                detectedUrlFromBar = "example.com",
-                chromeTextNorm = "example.com فتح في المتصفح نسخ الرابط",
-                hasExplicitUrlBarViewId = false
-            )
-        )
-    }
-
-    @Test
-    fun blocksTelegramInternalBrowserEvenWithDomainOnlyOutsideWebView() {
-        assertTrue(
-            InAppBrowserDetector.isUnsupportedInAppBrowser(
-                packageName = "org.telegram.messenger",
-                activityClass = "org.telegram.ui.LaunchActivity",
-                hasWebView = true,
-                detectedUrlFromBar = "news.bbc.co.uk",
-                chromeTextNorm = "news.bbc.co.uk",
-                hasExplicitUrlBarViewId = false
-            )
-        )
-    }
-
-    @Test
-    fun blocksTabbyShoppingBrowserForExternalStore() {
-        assertTrue(
-            InAppBrowserDetector.isUnsupportedInAppBrowser(
-                packageName = "ai.tabby.app",
-                activityClass = "ai.tabby.app.MainActivity",
-                hasWebView = true,
-                detectedUrlFromBar = "https://www.noon.com/saudi-ar/",
-                chromeTextNorm = "noon.com",
-                hasExplicitUrlBarViewId = false
-            )
-        )
-    }
-
-    @Test
-    fun allowsTabbyCheckoutAnd3dsAndOtpScreens() {
-        assertFalse(
-            InAppBrowserDetector.isUnsupportedInAppBrowser(
-                packageName = "ai.tabby.app",
-                activityClass = "ai.tabby.app.CheckoutActivity",
-                hasWebView = true,
-                detectedUrlFromBar = "tabby.sa",
-                chromeTextNorm = "tabby.sa اتمام الشراء رقم البطاقة رمز التحقق",
-                hasExplicitUrlBarViewId = false
-            )
-        )
-        assertFalse(
-            InAppBrowserDetector.isUnsupportedInAppBrowser(
-                packageName = "com.some.store",
-                activityClass = "com.some.store.MainActivity",
-                hasWebView = true,
-                detectedUrlFromBar = "https://secure.checkout.com/3ds",
-                chromeTextNorm = "3d secure otp verification code",
-                hasExplicitUrlBarViewId = true
-            )
-        )
-    }
-
-    @Test
-    fun ignoresPricesAndFileNamesInFallbackHostText() {
-        assertFalse(
-            InAppBrowserDetector.isUnsupportedInAppBrowser(
-                packageName = "ai.tabby.app",
-                activityClass = "ai.tabby.app.MainActivity",
-                hasWebView = true,
-                detectedUrlFromBar = "299.00",
-                chromeTextNorm = "299.00 tabby.sa",
-                hasExplicitUrlBarViewId = false
-            )
-        )
-        assertFalse(
-            InAppBrowserDetector.isUnsupportedInAppBrowser(
-                packageName = "org.telegram.messenger",
-                activityClass = "org.telegram.ui.LaunchActivity",
-                hasWebView = true,
-                detectedUrlFromBar = "invoice.pdf",
-                chromeTextNorm = "invoice.pdf",
-                hasExplicitUrlBarViewId = false
-            )
-        )
-    }
-
-    @Test
-    fun blocksExplicitInAppBrowserActivityAndChromeOutsideSupportedBrowsers() {
-        assertTrue(
-            InAppBrowserDetector.isUnsupportedInAppBrowser(
-                packageName = "com.instagram.android",
-                activityClass = "com.instagram.inappbrowser.BrowserActivity",
-                hasWebView = true,
-                detectedUrlFromBar = "example.org",
-                chromeTextNorm = "example.org open in browser",
-                hasExplicitUrlBarViewId = false
-            )
-        )
-        assertTrue(
-            InAppBrowserDetector.isUnsupportedInAppBrowser(
-                packageName = "com.twitter.android",
-                activityClass = "com.twitter.android.MainActivity",
-                hasWebView = true,
-                detectedUrlFromBar = "wikipedia.org",
-                chromeTextNorm = "wikipedia.org open in chrome copy link",
-                hasExplicitUrlBarViewId = false
-            )
-        )
-    }
-
-    @Test
-    fun ignoresSupportedBrowsersAndPlainEmailWebViews() {
-        assertFalse(
-            InAppBrowserDetector.isUnsupportedInAppBrowser(
+            InAppBrowserDetector.isCustomTabInSupportedBrowser(
                 packageName = "com.android.chrome",
                 activityClass = "org.chromium.chrome.browser.customtabs.CustomTabActivity",
-                hasWebView = true,
-                detectedUrlFromBar = "https://example.com",
-                chromeTextNorm = "open in browser",
-                hasExplicitUrlBarViewId = true
+                hasCustomTabToolbarViewId = false,
+                hasCloseButtonViewId = false,
+                hasStandaloneTabSwitcher = false,
+                chromeTextNorm = ""
+            )
+        )
+        assertTrue(
+            InAppBrowserDetector.isCustomTabInSupportedBrowser(
+                packageName = "com.android.chrome",
+                activityClass = "org.chromium.chrome.browser.customtabs.TranslucentCustomTabActivity",
+                hasCustomTabToolbarViewId = true,
+                hasCloseButtonViewId = true,
+                hasStandaloneTabSwitcher = false,
+                chromeTextNorm = "open in chrome"
+            )
+        )
+        // Normal standalone Chrome MUST remain allowed!
+        assertFalse(
+            InAppBrowserDetector.isCustomTabInSupportedBrowser(
+                packageName = "com.android.chrome",
+                activityClass = "org.chromium.chrome.browser.ChromeTabbedActivity",
+                hasCustomTabToolbarViewId = false,
+                hasCloseButtonViewId = false,
+                hasStandaloneTabSwitcher = true,
+                chromeTextNorm = ""
+            )
+        )
+    }
+
+    @Test
+    fun blocksDuckDuckGoAndFirefoxCustomTabsWhileAllowingStandalone() {
+        // DuckDuckGo Custom Tab (activity class & chrome cue)
+        assertTrue(
+            InAppBrowserDetector.isCustomTabInSupportedBrowser(
+                packageName = "com.duckduckgo.mobile.android",
+                activityClass = "com.duckduckgo.customtabs.impl.CustomTabActivity",
+                hasCustomTabToolbarViewId = false,
+                hasCloseButtonViewId = true,
+                hasStandaloneTabSwitcher = false,
+                chromeTextNorm = "powered by duckduckgo open in duckduckgo"
+            )
+        )
+        assertTrue(
+            InAppBrowserDetector.isCustomTabInSupportedBrowser(
+                packageName = "com.duckduckgo.mobile.android",
+                activityClass = "",
+                hasCustomTabToolbarViewId = false,
+                hasCloseButtonViewId = true,
+                hasStandaloneTabSwitcher = false,
+                chromeTextNorm = ""
+            )
+        )
+        // Standalone DuckDuckGo BrowserActivity with tabs switcher MUST remain allowed!
+        assertFalse(
+            InAppBrowserDetector.isCustomTabInSupportedBrowser(
+                packageName = "com.duckduckgo.mobile.android",
+                activityClass = "com.duckduckgo.app.browser.BrowserActivity",
+                hasCustomTabToolbarViewId = false,
+                hasCloseButtonViewId = false,
+                hasStandaloneTabSwitcher = true,
+                chromeTextNorm = ""
+            )
+        )
+        // Firefox ExternalAppBrowserActivity
+        assertTrue(
+            InAppBrowserDetector.isCustomTabInSupportedBrowser(
+                packageName = "org.mozilla.firefox",
+                activityClass = "org.mozilla.fenix.customtabs.ExternalAppBrowserActivity",
+                hasCustomTabToolbarViewId = false,
+                hasCloseButtonViewId = true,
+                hasStandaloneTabSwitcher = false,
+                chromeTextNorm = ""
+            )
+        )
+        // Standalone Firefox HomeActivity MUST remain allowed!
+        assertFalse(
+            InAppBrowserDetector.isCustomTabInSupportedBrowser(
+                packageName = "org.mozilla.firefox",
+                activityClass = "org.mozilla.fenix.HomeActivity",
+                hasCustomTabToolbarViewId = false,
+                hasCloseButtonViewId = false,
+                hasStandaloneTabSwitcher = true,
+                chromeTextNorm = ""
+            )
+        )
+    }
+
+    @Test
+    fun blocksBraveCustomTabByCueOnlyWhenNoTabSwitcher() {
+        assertTrue(
+            InAppBrowserDetector.isCustomTabInSupportedBrowser(
+                packageName = "com.brave.browser",
+                activityClass = "",
+                hasCustomTabToolbarViewId = false,
+                hasCloseButtonViewId = false,
+                hasStandaloneTabSwitcher = false,
+                chromeTextNorm = "open in brave"
             )
         )
         assertFalse(
-            InAppBrowserDetector.isUnsupportedInAppBrowser(
-                packageName = "com.google.android.gm",
-                activityClass = "com.google.android.gm.ConversationActivity",
-                hasWebView = true,
-                detectedUrlFromBar = null,
-                chromeTextNorm = "inbox reply forward",
-                hasExplicitUrlBarViewId = false
+            InAppBrowserDetector.isCustomTabInSupportedBrowser(
+                packageName = "com.brave.browser",
+                activityClass = "org.chromium.chrome.browser.ChromeTabbedActivity",
+                hasCustomTabToolbarViewId = false,
+                hasCloseButtonViewId = false,
+                hasStandaloneTabSwitcher = true,
+                chromeTextNorm = "open in brave"
             )
         )
-        assertFalse(
-            InAppBrowserDetector.isUnsupportedInAppBrowser(
+    }
+
+    // ---------- 2. Strict embedded WebViews / native in-app browsers ----------
+
+    @Test
+    fun blocksTelegramWebViewInstantViewAndBotWebViewEvenWithoutUrlBar() {
+        assertTrue(
+            InAppBrowserDetector.isStrictEmbeddedInAppBrowser(
                 packageName = "org.telegram.messenger",
                 activityClass = "org.telegram.ui.LaunchActivity",
-                hasWebView = false,
+                hasVisibleWebView = true,
+                hasLargeVisibleWebView = true,
                 detectedUrlFromBar = null,
-                chromeTextNorm = "chats contacts search",
-                hasExplicitUrlBarViewId = false
+                chromeTextNorm = "google"
+            )
+        )
+        assertTrue(
+            InAppBrowserDetector.isStrictEmbeddedInAppBrowser(
+                packageName = "org.telegram.messenger",
+                activityClass = "org.telegram.ui.ArticleViewer",
+                hasVisibleWebView = false,
+                hasLargeVisibleWebView = false,
+                detectedUrlFromBar = null,
+                chromeTextNorm = ""
+            )
+        )
+        assertTrue(
+            InAppBrowserDetector.isStrictEmbeddedInAppBrowser(
+                packageName = "org.telegram.messenger",
+                activityClass = "org.telegram.ui.WebviewActivity",
+                hasVisibleWebView = true,
+                hasLargeVisibleWebView = false,
+                detectedUrlFromBar = null,
+                chromeTextNorm = ""
+            )
+        )
+        // Normal Telegram chat list (no WebView, LaunchActivity) stays allowed!
+        assertFalse(
+            InAppBrowserDetector.isStrictEmbeddedInAppBrowser(
+                packageName = "org.telegram.messenger",
+                activityClass = "org.telegram.ui.LaunchActivity",
+                hasVisibleWebView = false,
+                hasLargeVisibleWebView = false,
+                detectedUrlFromBar = null,
+                chromeTextNorm = "chats contacts search"
+            )
+        )
+    }
+
+    @Test
+    fun blocksInstagramBrowserLiteAndFullScreenWebViewsStrictlyWithoutAutoExemptions() {
+        assertTrue(
+            InAppBrowserDetector.isStrictEmbeddedInAppBrowser(
+                packageName = "com.instagram.android",
+                activityClass = "com.instagram.inappbrowser.BrowserLiteInMainProcessActivity",
+                hasVisibleWebView = true,
+                hasLargeVisibleWebView = true,
+                detectedUrlFromBar = null,
+                chromeTextNorm = ""
+            )
+        )
+        // Strict mode: full-screen WebView inside Tabby/shopping/auth screen IS blocked per user choice
+        assertTrue(
+            InAppBrowserDetector.isStrictEmbeddedInAppBrowser(
+                packageName = "ai.tabby.app",
+                activityClass = "ai.tabby.app.CheckoutActivity",
+                hasVisibleWebView = true,
+                hasLargeVisibleWebView = true,
+                detectedUrlFromBar = "tabby.sa",
+                chromeTextNorm = "اتمام الشراء رمز التحقق"
+            )
+        )
+    }
+
+    @Test
+    fun evaluatesProminentWebViewBoundsProperly() {
+        // Full-screen WebView (1080x1900 on 1080x2400) -> true
+        assertTrue(InAppBrowserDetector.isWebViewProminentOnScreen("ai.tabby.app", 1080, 1900, 1080, 2400))
+        // Telegram half-sheet/bottom WebView (1080x500 = 20.8% height) -> true
+        assertTrue(InAppBrowserDetector.isWebViewProminentOnScreen("org.telegram.messenger", 1080, 500, 1080, 2400))
+        // Tiny inline ad/banner WebView (1080x120 = 5% height) -> false
+        assertFalse(InAppBrowserDetector.isWebViewProminentOnScreen("com.some.app", 1080, 120, 1080, 2400))
+        // Invalid/zero bounds -> false
+        assertFalse(InAppBrowserDetector.isWebViewProminentOnScreen("com.some.app", 0, 0, 1080, 2400))
+    }
+
+    @Test
+    fun ignoresPricesAndFilesWhenCheckingFallbackHostAndNeverMatchesSettings() {
+        assertFalse(InAppBrowserDetector.isLikelyWebHostCandidate("299.00", hasExplicitUrlBarViewId = false))
+        assertFalse(InAppBrowserDetector.isLikelyWebHostCandidate("invoice.pdf", hasExplicitUrlBarViewId = false))
+        assertTrue(InAppBrowserDetector.isLikelyWebHostCandidate("noon.com", hasExplicitUrlBarViewId = false))
+        assertTrue(InAppBrowserDetector.isLikelyWebHostCandidate("https://example.com/a", hasExplicitUrlBarViewId = false))
+        assertFalse(
+            InAppBrowserDetector.isStrictEmbeddedInAppBrowser(
+                packageName = "com.android.settings",
+                activityClass = "com.android.settings.SubSettings",
+                hasVisibleWebView = true,
+                hasLargeVisibleWebView = true,
+                detectedUrlFromBar = "example.com",
+                chromeTextNorm = ""
+            )
+        )
+        assertFalse(
+            InAppBrowserDetector.isStrictEmbeddedInAppBrowser(
+                packageName = "com.android.chrome",
+                activityClass = "org.chromium.chrome.browser.customtabs.CustomTabActivity",
+                hasVisibleWebView = true,
+                hasLargeVisibleWebView = true,
+                detectedUrlFromBar = "example.com",
+                chromeTextNorm = ""
             )
         )
     }

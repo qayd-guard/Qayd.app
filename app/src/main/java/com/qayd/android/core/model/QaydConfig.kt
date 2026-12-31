@@ -162,6 +162,7 @@ data class QaydConfig(
     val blockWhatsAppChannels: Boolean = false,
     val blockTelegramSearch: Boolean = false,
     val blockUnsupportedBrowsers: Boolean = true,
+    val blockInAppBrowsers: Boolean = false,
     val blockNewApps: Boolean = false,
 
     // Focus Mode
@@ -220,6 +221,7 @@ data class QaydConfig(
         put("blockWhatsAppChannels", blockWhatsAppChannels)
         put("blockTelegramSearch", blockTelegramSearch)
         put("blockUnsupportedBrowsers", blockUnsupportedBrowsers)
+        put("blockInAppBrowsers", blockInAppBrowsers)
         put("blockNewApps", blockNewApps)
 
         put("focusModeForceEnabled", focusModeForceEnabled)
@@ -493,6 +495,7 @@ data class QaydConfig(
                 blockWhatsAppChannels = obj.optBoolean("blockWhatsAppChannels", false),
                 blockTelegramSearch = obj.optBoolean("blockTelegramSearch", false),
                 blockUnsupportedBrowsers = obj.optBoolean("blockUnsupportedBrowsers", true),
+                blockInAppBrowsers = obj.optBoolean("blockInAppBrowsers", false),
                 blockNewApps = obj.optBoolean("blockNewApps", false),
                 focusModeForceEnabled = obj.optBoolean("focusModeForceEnabled", false),
                 focusDefaultMinutes = obj.optInt("focusDefaultMinutes", 60),

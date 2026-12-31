@@ -622,6 +622,7 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
                 "blockWhatsAppChannels" -> c.copy(blockWhatsAppChannels = value)
                 "blockTelegramSearch" -> c.copy(blockTelegramSearch = value)
                 "blockUnsupportedBrowsers" -> c.copy(blockUnsupportedBrowsers = value)
+                "blockInAppBrowsers" -> c.copy(blockInAppBrowsers = value)
                 "blockNewApps" -> {
                     val approved = if (value) {
                         runCatching {

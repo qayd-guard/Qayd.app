@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -40,7 +41,8 @@ private sealed class BlockRecovery {
         val pkg: String,
         val isBrowser: Boolean,
         val fallbackUrl: String?,
-        val signature: String
+        val signature: String,
+        val closeViewId: String? = null
     ) : BlockRecovery()
 }
 
@@ -357,8 +359,16 @@ class QaydAccessibilityService : AccessibilityService() {
             )
             return
         }
-        if (cfg.blockUnsupportedBrowsers && !isSupportedBrowser && pkg !in cachedBrowserPackages) {
-            if (handleUnsupportedInAppBrowser(app, cfg, event, pkg, eventCls)) return
+
+        // 5b. Dedicated Strict In-App Browser Blocking (separated from blockUnsupportedBrowsers!)
+        //     Blocks BOTH Custom Tabs inside supported browsers (Chrome, DuckDuckGo, Firefox, etc.)
+        //     AND embedded WebViews / native in-app browser activities inside Telegram, Tabby, IG, etc.
+        if (cfg.blockInAppBrowsers) {
+            if (isSupportedBrowser) {
+                if (handleSupportedBrowserCustomTab(app, cfg, event, pkg, eventCls)) return
+            } else if (pkg !in cachedBrowserPackages) {
+                if (handleEmbeddedInAppBrowser(app, cfg, event, pkg, eventCls)) return
+            }
         }
 
         // 6. Inspect secondary split-screen / floating browser windows so Split-Screen cannot bypass blocking!
@@ -912,12 +922,32 @@ class QaydAccessibilityService : AccessibilityService() {
         scope.launch { app.accountabilityManager.sendTamperAlert(reason) }
     }
 
+    private fun collectPackageRootsTopFirst(pkg: String): List<AccessibilityNodeInfo> {
+        val list = ArrayList<AccessibilityNodeInfo>(4)
+        runCatching {
+            val ws = windows
+            if (!ws.isNullOrEmpty()) {
+                for (i in ws.lastIndex downTo 0) {
+                    val r = ws[i].root ?: continue
+                    if (r.packageName?.toString() == pkg && r !in list) {
+                        list.add(r)
+                    }
+                }
+            }
+        }
+        val active = rootInActiveWindow
+        if (active != null && active.packageName?.toString() == pkg && active !in list) {
+            list.add(0, active)
+        }
+        return list.take(4)
+    }
+
     /**
-     * Detects embedded in-app browsers inside Telegram, Tabby, Instagram, X, etc.
-     * Governed by `blockUnsupportedBrowsers`: blocks ONLY when a clear URL bar / browser chrome
-     * or explicit browser Activity is open — keeping checkout, 3DS, OTP, and login screens working.
+     * Detects Custom Tabs launched inside SUPPORTED browsers (Chrome, DuckDuckGo, Firefox, Brave,
+     * Opera, Vivaldi, Ecosia, Tor, Spin, Free Adblocker Browser, 1DM, Web Video Cast).
+     * Never blocks standalone tabbed browsing!
      */
-    private fun handleUnsupportedInAppBrowser(
+    private fun handleSupportedBrowserCustomTab(
         app: QaydApplication,
         cfg: QaydConfig,
         event: AccessibilityEvent,
@@ -931,7 +961,7 @@ class QaydAccessibilityService : AccessibilityService() {
         if (!isStateOrClick && evtType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return false
 
         val now = System.currentTimeMillis()
-        if (!isStateOrClick && now - lastInAppBrowserScanAt < 260L) return false
+        if (!isStateOrClick && now - lastInAppBrowserScanAt < 200L) return false
         lastInAppBrowserScanAt = now
 
         val effectiveCls = if (evtType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventCls.isNotBlank()) {
@@ -942,70 +972,197 @@ class QaydAccessibilityService : AccessibilityService() {
             ""
         }
 
-        val root = rootInActiveWindow
-        val matchingRoot = if (root != null && root.packageName?.toString() == pkg) root else null
+        val roots = collectPackageRootsTopFirst(pkg)
+        var hasCustomTabToolbar = false
+        var closeViewId: String? = null
+        var hasStandaloneSwitcher = false
+        val chromeSb = StringBuilder(256)
 
-        var hasWebView = eventCls.contains("WebView", ignoreCase = true)
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        roots.forEach { queue.addLast(it) }
+        var visited = 0
+        val maxNodes = 110
+
+        while (queue.isNotEmpty() && visited < maxNodes) {
+            val node = queue.removeFirst()
+            visited++
+            if (!node.isVisibleToUser) continue
+            val cls = node.className?.toString().orEmpty()
+            // Skip WebView DOM so our budget inspects 100% of browser chrome/toolbar
+            if (InAppBrowserDetector.isWebViewClass(cls)) continue
+
+            val vid = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+            if (vid.isNotEmpty()) {
+                if (InAppBrowserDetector.CUSTOM_TAB_TOOLBAR_VIEW_ID_REGEX.containsMatchIn(vid)) {
+                    hasCustomTabToolbar = true
+                }
+                if (closeViewId == null && InAppBrowserDetector.CUSTOM_TAB_CLOSE_VIEW_ID_REGEX.containsMatchIn(vid)) {
+                    closeViewId = node.viewIdResourceName
+                }
+                if (InAppBrowserDetector.STANDALONE_TAB_SWITCHER_VIEW_ID_REGEX.containsMatchIn(vid)) {
+                    hasStandaloneSwitcher = true
+                }
+            }
+            if (chromeSb.length < 1600) {
+                node.text?.let { if (it.isNotBlank() && it.length <= 160) chromeSb.append(it).append(' ') }
+                node.contentDescription?.let { if (it.isNotBlank() && it.length <= 120) chromeSb.append(it).append(' ') }
+            }
+
+            val count = node.childCount
+            if (count > 0) {
+                val order = if (count <= 6) {
+                    (0 until count)
+                } else {
+                    listOf(0, 1, 2, count - 1, count - 2, count - 3) + (3 until (count - 3))
+                }
+                for (i in order) {
+                    val child = node.getChild(i) ?: continue
+                    if (visited + queue.size < maxNodes) queue.addLast(child)
+                }
+            }
+        }
+
+        val chromeNorm = if (chromeSb.isNotEmpty()) KeywordMatcher.normalizeText(chromeSb.toString()) else ""
+        val isCustomTab = InAppBrowserDetector.isCustomTabInSupportedBrowser(
+            packageName = pkg,
+            activityClass = effectiveCls,
+            hasCustomTabToolbarViewId = hasCustomTabToolbar,
+            hasCloseButtonViewId = closeViewId != null,
+            hasStandaloneTabSwitcher = hasStandaloneSwitcher,
+            chromeTextNorm = chromeNorm
+        )
+        if (!isCustomTab) return false
+
+        triggerBlockInstant(
+            app = app,
+            cfg = cfg,
+            pkg = pkg,
+            category = "متصفح داخلي محظور",
+            detail = "تم إغلاق المتصفح الداخلي (${appLabel(pkg)}) — افتح الرابط في متصفح مدعوم مستقل.",
+            recovery = BlockRecovery.BackWithLoopGuard(
+                pkg = pkg,
+                isBrowser = false,
+                fallbackUrl = null,
+                signature = "inapp_cct|$pkg",
+                closeViewId = closeViewId
+            ),
+            isTamper = false
+        )
+        return true
+    }
+
+    /**
+     * Strictly detects embedded WebViews / native in-app browser sheets inside apps
+     * (Telegram, Tabby, Instagram/Facebook BrowserLite, X, Reddit, WhatsApp, etc.).
+     * Uses topmost-window + reverse-child (z-order) traversal so overlaid bottom-sheet
+     * WebViews in Telegram are caught in the first few nodes even behind large chat lists!
+     */
+    private fun handleEmbeddedInAppBrowser(
+        app: QaydApplication,
+        cfg: QaydConfig,
+        event: AccessibilityEvent,
+        pkg: String,
+        eventCls: String
+    ): Boolean {
+        val evtType = event.eventType
+        val isStateOrClick = evtType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            evtType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
+            evtType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        if (!isStateOrClick && evtType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return false
+
+        val now = System.currentTimeMillis()
+        if (!isStateOrClick && now - lastInAppBrowserScanAt < 200L) return false
+        lastInAppBrowserScanAt = now
+
+        val effectiveCls = if (evtType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventCls.isNotBlank()) {
+            eventCls
+        } else if (lastActivityPkg == pkg) {
+            lastActivityClass
+        } else {
+            ""
+        }
+
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+        val isTelegram = DomainRules.TELEGRAM_REGEX.containsMatchIn(pkg.lowercase(Locale.ROOT))
+
+        val roots = collectPackageRootsTopFirst(pkg)
+        var hasVisibleWebView = InAppBrowserDetector.isWebViewClass(eventCls)
+        var hasLargeVisibleWebView = hasVisibleWebView && isTelegram
         var explicitBarUrl: String? = null
         var fallbackHostUrl: String? = null
         val chromeSb = StringBuilder(256)
+        val rect = Rect()
 
-        if (matchingRoot != null) {
-            val queue = ArrayDeque<AccessibilityNodeInfo>()
-            queue.addLast(matchingRoot)
-            var visited = 0
-            val maxNodes = 90
-            while (queue.isNotEmpty() && visited < maxNodes) {
-                val node = queue.removeFirst()
-                visited++
-                val cls = node.className?.toString().orEmpty()
-                if (cls.contains("WebView", ignoreCase = true)) {
-                    hasWebView = true
-                    // Do NOT descend into webpage DOM so our node budget inspects all toolbar/chrome nodes!
-                    continue
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        roots.forEach { queue.addLast(it) }
+        var visited = 0
+        val maxNodes = 180
+
+        while (queue.isNotEmpty() && visited < maxNodes) {
+            val node = queue.removeFirst()
+            visited++
+            if (!node.isVisibleToUser) continue
+
+            val cls = node.className?.toString().orEmpty()
+            if (InAppBrowserDetector.isWebViewClass(cls)) {
+                hasVisibleWebView = true
+                node.getBoundsInScreen(rect)
+                val prominent = InAppBrowserDetector.isWebViewProminentOnScreen(
+                    packageName = pkg,
+                    viewWidthPx = rect.width(),
+                    viewHeightPx = rect.height(),
+                    screenWidthPx = screenW,
+                    screenHeightPx = screenH
+                )
+                if (prominent || (isTelegram && (rect.width() <= 0 || rect.height() <= 0))) {
+                    hasLargeVisibleWebView = true
+                    break
                 }
-                val vid = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
-                val rawText = node.text?.toString()?.trim().orEmpty()
-                val rawCd = node.contentDescription?.toString()?.trim().orEmpty()
+                // Do NOT descend into webpage DOM so our node budget inspects all chrome/overlay siblings!
+                continue
+            }
 
-                if (rawText.isNotEmpty() && rawText.length <= 280) {
-                    if (chromeSb.length < 1600) chromeSb.append(rawText).append(' ')
-                    if (!isPlaceholderHint(rawText, node.hintText?.toString())) {
-                        if (explicitBarUrl == null && InAppBrowserDetector.URL_BAR_VIEW_ID_REGEX.containsMatchIn(vid) &&
-                            InAppBrowserDetector.isLikelyWebHostCandidate(rawText, hasExplicitUrlBarViewId = true)
-                        ) {
-                            explicitBarUrl = rawText
-                        } else if (fallbackHostUrl == null &&
-                            InAppBrowserDetector.isLikelyWebHostCandidate(rawText, hasExplicitUrlBarViewId = false)
-                        ) {
-                            fallbackHostUrl = rawText
-                        }
+            val vid = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+            val rawText = node.text?.toString()?.trim().orEmpty()
+            val rawCd = node.contentDescription?.toString()?.trim().orEmpty()
+
+            if (rawText.isNotEmpty() && rawText.length <= 280) {
+                if (chromeSb.length < 1600) chromeSb.append(rawText).append(' ')
+                if (!isPlaceholderHint(rawText, node.hintText?.toString())) {
+                    if (explicitBarUrl == null && InAppBrowserDetector.URL_BAR_VIEW_ID_REGEX.containsMatchIn(vid) &&
+                        InAppBrowserDetector.isLikelyWebHostCandidate(rawText, hasExplicitUrlBarViewId = true)
+                    ) {
+                        explicitBarUrl = rawText
+                    } else if (fallbackHostUrl == null &&
+                        InAppBrowserDetector.isLikelyWebHostCandidate(rawText, hasExplicitUrlBarViewId = false)
+                    ) {
+                        fallbackHostUrl = rawText
                     }
                 }
-                if (rawCd.isNotEmpty() && rawCd.length <= 160 && chromeSb.length < 1600) {
-                    chromeSb.append(rawCd).append(' ')
-                }
+            }
+            if (rawCd.isNotEmpty() && rawCd.length <= 160 && chromeSb.length < 1600) {
+                chromeSb.append(rawCd).append(' ')
+            }
 
-                val count = node.childCount
-                if (count > 0) {
-                    val order = if (count <= 6) {
-                        (0 until count)
-                    } else {
-                        listOf(0, 1, 2, count - 1, count - 2, count - 3) + (3 until (count - 3))
-                    }
-                    for (i in order) {
-                        val child = node.getChild(i) ?: continue
-                        if (visited + queue.size < maxNodes) queue.addLast(child)
-                    }
+            val count = node.childCount
+            if (count > 0) {
+                // Reverse child order (topmost Android z-order FIRST) so overlaid bottom-sheet
+                // browsers inside Telegram/Tabby are found immediately behind chat lists!
+                for (i in (count - 1) downTo 0) {
+                    val child = node.getChild(i) ?: continue
+                    if (visited + queue.size < maxNodes) queue.addLast(child)
                 }
             }
         }
 
         val chromeTextNorm = if (chromeSb.isNotEmpty()) KeywordMatcher.normalizeText(chromeSb.toString()) else ""
-        val blocked = InAppBrowserDetector.isUnsupportedInAppBrowser(
+        val blocked = InAppBrowserDetector.isStrictEmbeddedInAppBrowser(
             packageName = pkg,
             activityClass = effectiveCls,
-            hasWebView = hasWebView,
+            hasVisibleWebView = hasVisibleWebView,
+            hasLargeVisibleWebView = hasLargeVisibleWebView,
             detectedUrlFromBar = explicitBarUrl ?: fallbackHostUrl,
             chromeTextNorm = chromeTextNorm,
             hasExplicitUrlBarViewId = explicitBarUrl != null
@@ -1016,13 +1173,13 @@ class QaydAccessibilityService : AccessibilityService() {
             app = app,
             cfg = cfg,
             pkg = pkg,
-            category = "متصفح داخلي غير مدعوم",
-            detail = "تم حظر المتصفح الداخلي داخل (${appLabel(pkg)}) — افتح الرابط في أحد المتصفحات المدعومة.",
+            category = "متصفح داخلي محظور",
+            detail = "تم إغلاق المتصفح الداخلي (${appLabel(pkg)}) — افتح الرابط في متصفح مدعوم مستقل.",
             recovery = BlockRecovery.BackWithLoopGuard(
                 pkg = pkg,
                 isBrowser = false,
                 fallbackUrl = null,
-                signature = "inapp_browser|$pkg"
+                signature = "inapp_webview|$pkg"
             ),
             isTamper = false
         )
@@ -1294,7 +1451,7 @@ class QaydAccessibilityService : AccessibilityService() {
                     sameBlockStreak = 1
                 }
                 lastDismissedAtMs = now
-                ignoreEventsUntilMs = now + 380L
+                ignoreEventsUntilMs = now + 480L
 
                 // Wait ~90ms after overlay hides so Android returns input focus to the underlying app/browser
                 mainHandler.postDelayed({
@@ -1303,12 +1460,27 @@ class QaydAccessibilityService : AccessibilityService() {
                         sameBlockStreak = 0
                         lastDismissedSig = ""
                         redirectBrowserTab(recovery.pkg, recovery.fallbackUrl)
+                    } else if (!recovery.closeViewId.isNullOrBlank() && tryClickCloseButton(recovery.pkg, recovery.closeViewId)) {
+                        // Closed entire Custom Tab directly back to originating app!
                     } else {
                         performGlobalAction(GLOBAL_ACTION_BACK)
                     }
                 }, 90L)
             }
         }
+    }
+
+    private fun tryClickCloseButton(pkg: String, viewId: String): Boolean {
+        val roots = collectPackageRootsTopFirst(pkg)
+        for (root in roots) {
+            val nodes = runCatching { root.findAccessibilityNodeInfosByViewId(viewId) }.getOrNull() ?: continue
+            for (n in nodes) {
+                if (n.isClickable && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                val parent = n.parent
+                if (parent != null && parent.isClickable && parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            }
+        }
+        return false
     }
 
     private fun isLoopRepeat(signature: String): Boolean {

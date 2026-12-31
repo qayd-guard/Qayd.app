@@ -395,4 +395,23 @@ class AccountabilityAndStoreRobolectricTest {
         assertEquals("جوال أحمد", ov.alerts[0].deviceName)
         assertEquals("link-1", ov.alerts[0].linkId)
     }
+
+    @Test
+    fun blockInAppBrowsersDefaultsOffAndPersistsSeparatelyFromUnsupportedBrowsers() {
+        val defaultCfg = QaydConfig()
+        assertTrue(defaultCfg.blockUnsupportedBrowsers)
+        assertFalse(defaultCfg.blockInAppBrowsers)
+
+        // Legacy config with blockUnsupportedBrowsers=true MUST keep blockInAppBrowsers=false
+        val legacyJson = JSONObject().put("blockUnsupportedBrowsers", true)
+        val parsedLegacy = QaydConfig.fromJson(legacyJson)
+        assertTrue(parsedLegacy.blockUnsupportedBrowsers)
+        assertFalse(parsedLegacy.blockInAppBrowsers)
+
+        // Explicit round-trip with both toggles independent
+        val custom = QaydConfig(blockUnsupportedBrowsers = false, blockInAppBrowsers = true)
+        val roundTripped = QaydConfig.fromJson(custom.toJson())
+        assertFalse(roundTripped.blockUnsupportedBrowsers)
+        assertTrue(roundTripped.blockInAppBrowsers)
+    }
 }
