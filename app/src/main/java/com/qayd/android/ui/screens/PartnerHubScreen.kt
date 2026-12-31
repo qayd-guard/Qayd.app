@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhoneAndroid
@@ -26,6 +27,8 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import com.qayd.android.ui.components.QaydTextField
@@ -80,6 +83,8 @@ fun PartnerHubScreen(
     onDecideRequest: (IncomingApprovalRequest, Boolean) -> Unit,
     onShowRecoveryCode: (String, (String) -> Unit) -> Unit,
     onUnlinkDevice: (String) -> Unit,
+    onDeleteAlert: (String) -> Unit = {},
+    onDeleteAllAlerts: () -> Unit = {},
     onUpgradeToBoth: () -> Unit,
     onShowToast: (String) -> Unit
 ) {
@@ -91,6 +96,7 @@ fun PartnerHubScreen(
     var password by remember { mutableStateOf("") }
     var confirmCriticalReq by remember { mutableStateOf<IncomingApprovalRequest?>(null) }
     var unlinkTarget by remember { mutableStateOf<LinkedDeviceItem?>(null) }
+    var confirmDeleteAllAlerts by remember { mutableStateOf(false) }
     var recoveryDialogCode by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(signedIn) {
@@ -366,12 +372,23 @@ fun PartnerHubScreen(
 
             // Security Alerts
             item {
-                Text(
-                    "سجل التنبيهات (${overview.alerts.size})",
-                    color = p.textPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "سجل التنبيهات (${overview.alerts.size})",
+                        color = p.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (overview.alerts.isNotEmpty()) {
+                        TextButton(onClick = { confirmDeleteAllAlerts = true }) {
+                            Text("حذف الكل", color = p.danger, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
             if (overview.alerts.isEmpty()) {
                 item {
@@ -393,6 +410,13 @@ fun PartnerHubScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("${a.title} · ${a.deviceName}", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                                 Text(a.body, color = p.textSecondary, fontSize = 11.5.sp)
+                            }
+                            IconButton(onClick = { onDeleteAlert(a.id) }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "حذف التنبيه",
+                                    tint = p.danger
+                                )
                             }
                         }
                     }
@@ -483,6 +507,21 @@ fun PartnerHubScreen(
                 }) { Text("نعم، فك الارتباط", color = p.danger, fontWeight = FontWeight.Bold) }
             },
             dismissButton = { TextButton(onClick = { unlinkTarget = null }) { Text("إلغاء") } }
+        )
+    }
+
+    if (confirmDeleteAllAlerts) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteAllAlerts = false },
+            title = { Text("حذف جميع التنبيهات", fontWeight = FontWeight.Bold) },
+            text = { Text("هل تريد حذف جميع الإشعارات والتنبيهات من سجل الشريك نهائياً؟") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDeleteAllAlerts = false
+                    onDeleteAllAlerts()
+                }) { Text("نعم، حذف الكل", color = p.danger, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeleteAllAlerts = false }) { Text("إلغاء") } }
         )
     }
 

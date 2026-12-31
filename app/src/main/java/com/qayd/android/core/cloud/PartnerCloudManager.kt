@@ -365,6 +365,27 @@ class PartnerCloudManager(private val store: SecureConfigStore) {
         return resp.ok && resp.json.optBoolean("ok", false)
     }
 
+    suspend fun deleteAlert(alertId: String): Boolean {
+        val jwt = ensureFreshAccessToken() ?: return false
+        if (alertId.isBlank()) return false
+        val resp = SupabaseClient.postJson(
+            "/functions/v1/partner-link-manage",
+            JSONObject().put("op", "delete_alert").put("alertId", alertId),
+            bearerJwt = jwt
+        )
+        return resp.ok && resp.json.optBoolean("ok", false)
+    }
+
+    suspend fun deleteAllAlerts(): Boolean {
+        val jwt = ensureFreshAccessToken() ?: return false
+        val resp = SupabaseClient.postJson(
+            "/functions/v1/partner-link-manage",
+            JSONObject().put("op", "delete_all_alerts"),
+            bearerJwt = jwt
+        )
+        return resp.ok && resp.json.optBoolean("ok", false)
+    }
+
     // ---------- Protected Android Device Operations (Standalone Android-to-Android!) ----------
 
     suspend fun registerThisAndroidAsProtectedDevice(appVersion: String): Pair<Boolean, String> {

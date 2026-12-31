@@ -1264,6 +1264,38 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
         showToast("تم تحديد جميع التنبيهات كمقروءة ✓")
     }
 
+    fun deleteAlert(alertId: String) {
+        val previous = _partnerOverview.value.alerts
+        if (previous.none { it.id == alertId }) return
+        _partnerOverview.value = _partnerOverview.value.copy(
+            alerts = previous.filterNot { it.id == alertId }
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = runCatching { cloud.deleteAlert(alertId) }.getOrDefault(false)
+            if (!ok) {
+                _partnerOverview.value = _partnerOverview.value.copy(alerts = previous)
+                showToast("تعذّر حذف الإشعار — تحقق من اتصال الإنترنت.")
+            } else {
+                showToast("تم حذف الإشعار.")
+            }
+        }
+    }
+
+    fun deleteAllAlerts() {
+        val previous = _partnerOverview.value.alerts
+        if (previous.isEmpty()) return
+        _partnerOverview.value = _partnerOverview.value.copy(alerts = emptyList())
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = runCatching { cloud.deleteAllAlerts() }.getOrDefault(false)
+            if (!ok) {
+                _partnerOverview.value = _partnerOverview.value.copy(alerts = previous)
+                showToast("تعذّر حذف الإشعارات — تحقق من اتصال الإنترنت.")
+            } else {
+                showToast("تم حذف جميع الإشعارات.")
+            }
+        }
+    }
+
     fun rotatePartnerKeyNow() {
         viewModelScope.launch {
             _busy.value = true

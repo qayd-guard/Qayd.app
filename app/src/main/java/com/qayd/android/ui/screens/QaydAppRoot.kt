@@ -36,6 +36,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LightMode
@@ -50,6 +51,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -241,6 +243,8 @@ fun QaydAppRoot(
                         onDecideRequest = vm::decideIncomingRequest,
                         onShowRecoveryCode = vm::loadRecoveryCodeForPartner,
                         onUnlinkDevice = vm::unlinkDeviceAsPartner,
+                        onDeleteAlert = vm::deleteAlert,
+                        onDeleteAllAlerts = vm::deleteAllAlerts,
                         onUpgradeToBoth = vm::upgradePartnerOnlyToBoth,
                         onShowToast = vm::showToast
                     )
@@ -277,6 +281,8 @@ fun QaydAppRoot(
                     onDismiss = { showNotificationsDialog = false },
                     onRefresh = { vm.refreshPartnerOverview() },
                     onMarkAllRead = vm::markAllAlertsRead,
+                    onDeleteAlert = vm::deleteAlert,
+                    onDeleteAllAlerts = vm::deleteAllAlerts,
                     onOpenPartnerHub = {
                         showNotificationsDialog = false
                         vm.refreshPartnerOverview()
@@ -481,6 +487,8 @@ fun QaydAppRoot(
                             onDecideRequest = vm::decideIncomingRequest,
                             onShowRecoveryCode = vm::loadRecoveryCodeForPartner,
                             onUnlinkDevice = vm::unlinkDeviceAsPartner,
+                            onDeleteAlert = vm::deleteAlert,
+                            onDeleteAllAlerts = vm::deleteAllAlerts,
                             onUpgradeToBoth = {},
                             onShowToast = vm::showToast
                         )
@@ -583,6 +591,8 @@ fun QaydAppRoot(
                 onDismiss = { showNotificationsDialog = false },
                 onRefresh = { vm.refreshPartnerOverview() },
                 onMarkAllRead = vm::markAllAlertsRead,
+                onDeleteAlert = vm::deleteAlert,
+                onDeleteAllAlerts = vm::deleteAllAlerts,
                 onOpenPartnerHub = {
                     showNotificationsDialog = false
                     previousTab = selectedTab
@@ -707,11 +717,14 @@ private fun NotificationsDialog(
     onDismiss: () -> Unit,
     onRefresh: () -> Unit,
     onMarkAllRead: () -> Unit,
+    onDeleteAlert: (String) -> Unit,
+    onDeleteAllAlerts: () -> Unit,
     onOpenPartnerHub: () -> Unit
 ) {
     val p = LocalQaydPalette.current
     val unreadAlerts = overview.alerts.filter { !it.isRead }
     val totalCount = overview.invites.size + overview.pendingRequests.size + unreadAlerts.size
+    var confirmClearAll by remember { mutableStateOf(false) }
 
     QaydGlassDialog(
         title = "الإشعارات والتنبيهات",
@@ -802,9 +815,14 @@ private fun NotificationsDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text("التنبيهات الأمنية (${overview.alerts.size})", color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
-                        if (unreadAlerts.isNotEmpty()) {
-                            TextButton(onClick = onMarkAllRead) {
-                                Text("تحديد كمقروء", color = p.accentEmerald, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (unreadAlerts.isNotEmpty()) {
+                                TextButton(onClick = onMarkAllRead) {
+                                    Text("تحديد كمقروء", color = p.accentEmerald, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            TextButton(onClick = { confirmClearAll = true }) {
+                                Text("حذف الكل", color = p.danger, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -816,7 +834,7 @@ private fun NotificationsDialog(
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(if (!a.isRead) p.accentEmerald.copy(alpha = 0.08f) else p.chipBg)
                                 .border(1.dp, if (!a.isRead) p.accentEmerald.copy(alpha = 0.32f) else p.glassBorderSoft, RoundedCornerShape(14.dp))
-                                .padding(10.dp),
+                                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.Top
                         ) {
                             LiquidIconBadge(Icons.Rounded.NotificationsActive, tint, size = 30.dp)
@@ -825,11 +843,37 @@ private fun NotificationsDialog(
                                 Text(a.title, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
                                 Text("${a.deviceName}: ${a.body}", color = p.textSecondary, fontSize = 11.sp, lineHeight = 16.sp)
                             }
+                            IconButton(
+                                onClick = { onDeleteAlert(a.id) },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "حذف الإشعار",
+                                    tint = p.danger,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (confirmClearAll) {
+        AlertDialog(
+            onDismissRequest = { confirmClearAll = false },
+            title = { Text("حذف جميع الإشعارات", fontWeight = FontWeight.Bold) },
+            text = { Text("هل تريد حذف جميع الإشعارات والتنبيهات نهائياً؟") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClearAll = false
+                    onDeleteAllAlerts()
+                }) { Text("نعم، حذف الكل", color = p.danger, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { confirmClearAll = false }) { Text("إلغاء") } }
+        )
     }
 }
 
