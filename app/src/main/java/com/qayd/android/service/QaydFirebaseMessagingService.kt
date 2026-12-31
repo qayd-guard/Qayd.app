@@ -13,6 +13,9 @@ import com.qayd.android.R
 import com.qayd.android.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -32,6 +35,7 @@ class QaydFirebaseMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         val data = message.data
         val type = data["type"].orEmpty()
+        _pushEvents.tryEmit(type)
         val title = data["title"].orEmpty().ifBlank { "قَيد — تنبيه شريك الأمان" }
         val body = data["body"].orEmpty().ifBlank { "افتح التطبيق لمراجعة التفاصيل." }
 
@@ -83,5 +87,7 @@ class QaydFirebaseMessagingService : FirebaseMessagingService() {
     companion object {
         const val CHANNEL_PARTNER_REQUESTS = "qayd_partner_requests"
         const val EXTRA_OPEN_PARTNER_HUB = "extra_open_partner_hub"
+        private val _pushEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+        val pushEvents: SharedFlow<String> = _pushEvents.asSharedFlow()
     }
 }

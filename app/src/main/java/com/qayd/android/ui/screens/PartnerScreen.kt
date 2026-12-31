@@ -450,13 +450,15 @@ fun PartnerScreen(
                                                 fontWeight = FontWeight.Bold,
                                                 modifier = Modifier.weight(1f)
                                             )
-                                            PillButton(
-                                                text = "تغيير الحساب",
-                                                onClick = onOpenAuthScreen,
-                                                tone = PillTone.SOFT,
-                                                compact = true,
-                                                enabled = !busy
-                                            )
+                                            if (acc.partnerLinkStatus != "active") {
+                                                PillButton(
+                                                    text = "تغيير الحساب",
+                                                    onClick = onOpenAuthScreen,
+                                                    tone = PillTone.SOFT,
+                                                    compact = true,
+                                                    enabled = !busy
+                                                )
+                                            }
                                         }
                                         Spacer(Modifier.height(10.dp))
                                         QaydTextField(

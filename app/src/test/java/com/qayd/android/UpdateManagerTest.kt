@@ -124,5 +124,12 @@ class UpdateManagerTest {
         assertFalse(SelfUpdateGuard.isUnknownSourcesSettingsAllowed(unknownSourcesAr, now, 0L))
         assertTrue(SelfUpdateGuard.isUnknownSourcesSettingsAllowed(unknownSourcesAr, now, until))
         assertFalse(SelfUpdateGuard.isUnknownSourcesSettingsAllowed(appInfoPage, now, until))
+
+        // Fast window-active helpers (used to skip BFS during PackageInstaller uninstalls)
+        assertFalse(SelfUpdateGuard.isSelfUpdateWindowActive(now, 0L))
+        assertFalse(SelfUpdateGuard.isSelfUpdateWindowActive(until, until))
+        assertTrue(SelfUpdateGuard.isSelfUpdateWindowActive(now, until))
+        assertFalse(SelfUpdateGuard.isUnknownSourcesWindowActive(now, 0L))
+        assertTrue(SelfUpdateGuard.isUnknownSourcesWindowActive(now, until))
     }
 }

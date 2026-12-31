@@ -1007,6 +1007,8 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
         _authUiState.value = PartnerAuthUiState.Idle
     }
 
+    fun isAccountChangeLocked(): Boolean = accountability.isAccountChangeLocked()
+
     fun handleAuthDeepLink(rawUri: String) {
         val parsed = AuthDeepLinkParser.parse(rawUri)
         if (!parsed.isAuthLink) return
@@ -1033,6 +1035,13 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
         if (parsed.accessToken.isBlank()) {
             showToast("تم فتح قَيد — إذا أكّدت بريدك الإلكتروني، يمكنك الآن تسجيل الدخول.")
             openAuthIfProtected()
+            return
+        }
+
+        if (isAccountChangeLocked()) {
+            val msg = "لا يمكن تغيير الحساب أثناء ارتباط هذا الجهاز بشريك الأمان — اطلب فك الارتباط أولاً."
+            _authUiState.value = PartnerAuthUiState.Error(msg)
+            showToast(msg)
             return
         }
 
@@ -1071,6 +1080,12 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loginAccount(email: String, password: String) {
+        if (isAccountChangeLocked()) {
+            val msg = "لا يمكن تغيير الحساب أثناء ارتباط هذا الجهاز بشريك الأمان — اطلب فك الارتباط أولاً."
+            _authUiState.value = PartnerAuthUiState.Error(msg)
+            showToast(msg)
+            return
+        }
         val cleanEmail = email.trim().lowercase()
         if (!cleanEmail.contains('@') || password.length < 6) {
             val msg = "أدخل بريداً صحيحاً وكلمة مرور من 6 خانات على الأقل."
@@ -1109,6 +1124,12 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun signUpAccount(email: String, password: String) {
+        if (isAccountChangeLocked()) {
+            val msg = "لا يمكن إنشاء حساب آخر أو تغييره أثناء ارتباط هذا الجهاز بشريك الأمان — اطلب فك الارتباط أولاً."
+            _authUiState.value = PartnerAuthUiState.Error(msg)
+            showToast(msg)
+            return
+        }
         val cleanEmail = email.trim().lowercase()
         if (!cleanEmail.contains('@') || password.length < 6) {
             val msg = "أدخل بريداً صحيحاً وكلمة مرور من 6 خانات على الأقل."
@@ -1176,10 +1197,12 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun logoutAccount() {
-        val cfg = store.get()
-        if (accountability.isLockArmed() && cfg.accountability.mode == AccountabilityMode.MOBILE_APP) {
-            showToast("لا يمكن تسجيل الخروج أثناء قفل شريك الأمان — اطلب فك الارتباط أولاً.")
+        if (isAccountChangeLocked()) {
+            showToast("لا يمكن تسجيل الخروج أثناء ارتباط هذا الجهاز بشريك الأمان — اطلب فك الارتباط أولاً.")
             return
+        }
+        if (store.get().accountability.partnerLinkStatus == "pending") {
+            viewModelScope.launch(Dispatchers.IO) { cloud.cancelPendingInviteFromThisAndroid() }
         }
         store.updateConfig {
             it.copy(
@@ -1204,13 +1227,41 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
         showToast("تم تسجيل الخروج.")
     }
 
-    fun refreshPartnerOverview() {
+    private var silentOverviewInFlight = false
+
+    fun refreshPartnerOverview(silent: Boolean = false) {
+        if (silent && (_busy.value || silentOverviewInFlight)) return
         viewModelScope.launch {
-            _busy.value = true
-            val ov = cloud.fetchPartnerOverview()
-            _busy.value = false
-            _partnerOverview.value = ov
+            if (silent) silentOverviewInFlight = true else _busy.value = true
+            try {
+                val ov = cloud.fetchPartnerOverview()
+                if (!silent || ov.ok) {
+                    _partnerOverview.value = ov
+                }
+            } finally {
+                if (silent) silentOverviewInFlight = false else _busy.value = false
+            }
         }
+    }
+
+    fun refreshPartnerOverviewIfSignedIn() {
+        if (store.get().accountability.ownerAccountEmail.isNotBlank()) {
+            refreshPartnerOverview(silent = true)
+        }
+    }
+
+    fun markAllAlertsRead() {
+        val unread = _partnerOverview.value.alerts.filter { !it.isRead }
+        if (unread.isEmpty()) return
+        _partnerOverview.value = _partnerOverview.value.copy(
+            alerts = _partnerOverview.value.alerts.map { it.copy(isRead = true) }
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            unread.forEach { alert ->
+                runCatching { cloud.markAlertRead(alert.id) }
+            }
+        }
+        showToast("تم تحديد جميع التنبيهات كمقروءة ✓")
     }
 
     fun rotatePartnerKeyNow() {

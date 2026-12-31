@@ -30,6 +30,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import com.qayd.android.ui.components.QaydTextField
 import androidx.compose.runtime.Composable
+import com.qayd.android.service.QaydFirebaseMessagingService
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,11 +68,13 @@ fun PartnerHubScreen(
     overview: PartnerOverview,
     busy: Boolean,
     isPartnerOnlyShell: Boolean,
+    accountLocked: Boolean = false,
     onLogin: (String, String) -> Unit,
     onSignUp: (String, String) -> Unit,
     onResetPassword: (String) -> Unit,
     onLogout: () -> Unit,
     onRefresh: () -> Unit,
+    onSilentRefresh: () -> Unit = onRefresh,
     onRotateKeyNow: () -> Unit,
     onRespondInvite: (String, Boolean) -> Unit,
     onDecideRequest: (IncomingApprovalRequest, Boolean) -> Unit,
@@ -91,6 +95,22 @@ fun PartnerHubScreen(
 
     LaunchedEffect(signedIn) {
         if (signedIn) onRefresh()
+    }
+
+    // Instant refresh on incoming FCM push even while PartnerHub stays open on screen
+    LaunchedEffect(signedIn) {
+        if (!signedIn) return@LaunchedEffect
+        QaydFirebaseMessagingService.pushEvents.collect {
+            onSilentRefresh()
+        }
+    }
+
+    // Gentle foreground poll so Samsung/Doze FCM delays never stall incoming requests
+    LaunchedEffect(signedIn) {
+        while (signedIn) {
+            delay(6_000)
+            onSilentRefresh()
+        }
     }
 
     LazyColumn(
@@ -395,11 +415,21 @@ fun PartnerHubScreen(
                                 modifier = Modifier.weight(1f)
                             )
                         }
-                        PillButton(
-                            text = "تسجيل الخروج",
-                            onClick = onLogout,
-                            tone = PillTone.SOFT,
-                            compact = true
+                        if (!accountLocked) {
+                            PillButton(
+                                text = "تسجيل الخروج",
+                                onClick = onLogout,
+                                tone = PillTone.SOFT,
+                                compact = true
+                            )
+                        }
+                    }
+                    if (accountLocked) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "لا يمكن تسجيل الخروج أو تغيير الحساب أثناء ارتباط هذا الجهاز بشريك الأمان — اطلب فك الارتباط أولاً.",
+                            color = p.textMuted,
+                            fontSize = 11.5.sp
                         )
                     }
                 }

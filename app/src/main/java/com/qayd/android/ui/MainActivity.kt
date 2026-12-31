@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
         vm.refreshHealth()
         vm.loadInstalledApps()
         vm.syncProtectedDeviceNow()
+        vm.refreshPartnerOverviewIfSignedIn()
     }
 
     private fun requestNotificationsIfNeeded() {

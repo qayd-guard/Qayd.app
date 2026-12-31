@@ -35,7 +35,7 @@ object PartnerCrypto {
         targetSha256: String,
         decision: String,
         decidedAtEpochSec: Long
-    ): String = "v1|$requestCode|$deviceCode|$actionType|${targetSha256.lowercase()}|$decision|$decidedAtEpochSec"
+    ): String = "v1|${requestCode.trim().uppercase()}|${deviceCode.trim().uppercase()}|$actionType|${targetSha256.lowercase()}|$decision|$decidedAtEpochSec"
 
     /**
      * Exports raw 64-byte big-endian X||Y coordinates (128 lowercase hex chars)

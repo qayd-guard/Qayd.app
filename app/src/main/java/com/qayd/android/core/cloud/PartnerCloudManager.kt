@@ -354,6 +354,17 @@ class PartnerCloudManager(private val store: SecureConfigStore) {
         }
     }
 
+    suspend fun markAlertRead(alertId: String): Boolean {
+        val jwt = ensureFreshAccessToken() ?: return false
+        if (alertId.isBlank()) return false
+        val resp = SupabaseClient.postJson(
+            "/functions/v1/partner-link-manage",
+            JSONObject().put("op", "mark_alert_read").put("alertId", alertId),
+            bearerJwt = jwt
+        )
+        return resp.ok && resp.json.optBoolean("ok", false)
+    }
+
     // ---------- Protected Android Device Operations (Standalone Android-to-Android!) ----------
 
     suspend fun registerThisAndroidAsProtectedDevice(appVersion: String): Pair<Boolean, String> {
@@ -408,7 +419,13 @@ class PartnerCloudManager(private val store: SecureConfigStore) {
                 )
             )
         }
-        return true to "تم إرسال دعوة الربط — اطلب من الشريك قبولها من تطبيقه."
+        val accountExists = resp.json.optBoolean("partnerAccountExists", true)
+        val warning = resp.json.optString("warning").trim()
+        return if (!accountExists) {
+            true to warning.ifBlank { "تنبيه: لا يوجد حساب قَيد مسجّل بهذا البريد الإلكتروني حتى الآن — تأكد من صحة الإملاء أو أن الشريك أنشأ حسابه." }
+        } else {
+            true to "تم إرسال دعوة الربط — اطلب من الشريك قبولها من تطبيقه."
+        }
     }
 
     suspend fun cancelPendingInviteFromThisAndroid(): Pair<Boolean, String> {

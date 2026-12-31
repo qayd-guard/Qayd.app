@@ -70,6 +70,16 @@ object SelfUpdateGuard {
         unknownSourcesAllowedUntilElapsedMs = 0L
     }
 
+    fun isSelfUpdateWindowActive(
+        nowElapsedMs: Long = SystemClock.elapsedRealtime(),
+        allowedUntilElapsedMs: Long = selfUpdateAllowedUntilElapsedMs
+    ): Boolean = allowedUntilElapsedMs > 0L && nowElapsedMs < allowedUntilElapsedMs
+
+    fun isUnknownSourcesWindowActive(
+        nowElapsedMs: Long = SystemClock.elapsedRealtime(),
+        allowedUntilElapsedMs: Long = unknownSourcesAllowedUntilElapsedMs
+    ): Boolean = allowedUntilElapsedMs > 0L && nowElapsedMs < allowedUntilElapsedMs
+
     fun isSelfUpdateDialogAllowed(
         screenTextNorm: String,
         nowElapsedMs: Long = SystemClock.elapsedRealtime(),

@@ -63,6 +63,17 @@ class AccountabilityManager(
         }
     }
 
+    /**
+     * Prevents logging out or swapping accounts on a device that is actively linked to a partner.
+     * Note: A PARTNER_ONLY phone has partnerLinkStatus != "active" and isLockArmed() == false,
+     * so partners can always switch accounts freely on their own monitoring device.
+     */
+    fun isAccountChangeLocked(): Boolean {
+        val acc = store.get().accountability
+        return acc.partnerLinkStatus == "active" ||
+            (isLockArmed() && acc.mode == AccountabilityMode.MOBILE_APP)
+    }
+
     fun findExistingPending(action: String, targetJson: String = ""): PendingChallenge? {
         val normalizedTarget = targetJson.ifBlank { "{}" }
         val targetHash = PartnerCrypto.sha256HexLower(normalizedTarget)

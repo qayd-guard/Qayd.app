@@ -280,4 +280,60 @@ class AccountabilityAndStoreRobolectricTest {
         assertEquals("active", after.accountability.partnerLinkStatus)
         assertEquals("partner@example.com", after.accountability.partnerAccountEmail)
     }
+
+    @Test
+    fun accountChangeIsLockedWhilePartnerLinkIsActiveAndUnlockedForPartnerOnly() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val store = SecureConfigStore(ctx, secretEncryptor = { "test_enc_$it" })
+        val mgr = AccountabilityManager(ctx, store)
+
+        // Partner-only monitoring phone (no active link on itself) can always log out/switch
+        store.updateConfig {
+            it.copy(
+                appRole = AppRole.PARTNER_ONLY,
+                accountability = AccountabilityConfig(
+                    mode = AccountabilityMode.MOBILE_APP,
+                    ownerAccountEmail = "partner@example.com",
+                    partnerLinkStatus = "none"
+                )
+            )
+        }
+        assertFalse(mgr.isAccountChangeLocked())
+
+        // Pending invite is not yet linked -> still allowed to switch/cancel
+        store.updateConfig {
+            it.copy(
+                appRole = AppRole.PROTECTED_ONLY,
+                accountability = it.accountability.copy(partnerLinkStatus = "pending")
+            )
+        }
+        assertFalse(mgr.isAccountChangeLocked())
+
+        // Active partner link MUST block logout/re-login even if strictTamperLock is false
+        store.updateConfig {
+            it.copy(
+                strictTamperLock = false,
+                accountability = it.accountability.copy(
+                    mode = AccountabilityMode.MOBILE_APP,
+                    isArmed = false,
+                    partnerLinkStatus = "active",
+                    partnerLinkId = "link-active-2",
+                    partnerSignPubKeyHex = "d".repeat(128)
+                )
+            )
+        }
+        assertTrue(mgr.isAccountChangeLocked())
+
+        // After partner unlinks -> unlocked again
+        store.updateConfig {
+            it.copy(
+                accountability = it.accountability.copy(
+                    partnerLinkStatus = "none",
+                    partnerLinkId = "",
+                    partnerSignPubKeyHex = ""
+                )
+            )
+        }
+        assertFalse(mgr.isAccountChangeLocked())
+    }
 }

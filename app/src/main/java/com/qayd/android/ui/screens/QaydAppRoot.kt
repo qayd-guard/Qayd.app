@@ -2,6 +2,12 @@ package com.qayd.android.ui.screens
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -33,6 +39,8 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
@@ -57,6 +65,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.invisibleToUser
 import androidx.compose.ui.semantics.semantics
@@ -64,12 +73,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qayd.android.R
+import com.qayd.android.core.cloud.PartnerOverview
 import com.qayd.android.core.model.AppRole
 import com.qayd.android.core.security.UpdateStatus
 import com.qayd.android.ui.QaydViewModel
 import com.qayd.android.ui.components.AuroraBackdrop
 import com.qayd.android.ui.components.FloatingNavCapsule
+import com.qayd.android.ui.components.LiquidIconBadge
 import com.qayd.android.ui.components.NavTabItem
+import com.qayd.android.ui.components.PillButton
+import com.qayd.android.ui.components.PillTone
+import com.qayd.android.ui.components.QaydGlassDialog
 import com.qayd.android.ui.components.liquidClickable
 import com.qayd.android.ui.components.qaydSheetEnter
 import com.qayd.android.ui.components.qaydSheetExit
@@ -117,8 +131,20 @@ fun QaydAppRoot(
     var selectedTab by remember(isPartnerOnly) { mutableStateOf(if (isPartnerOnly) "partner_hub" else "home") }
     var previousTab by remember(isPartnerOnly) { mutableStateOf(selectedTab) }
     var showPartnerAuthScreen by remember { mutableStateOf(false) }
+    var showNotificationsDialog by remember { mutableStateOf(false) }
     var showGuide by remember(cfg.appRole, cfg.onboardingCompleted) {
         mutableStateOf(!isPartnerOnly && !cfg.onboardingCompleted)
+    }
+
+    val isSignedIn = cfg.accountability.ownerAccountEmail.isNotBlank()
+    val unreadAlertsCount = overview.alerts.count { !it.isRead }
+    val notificationCount = overview.invites.size + overview.pendingRequests.size + unreadAlertsCount
+
+    LaunchedEffect(isSignedIn) {
+        while (isSignedIn) {
+            vm.refreshPartnerOverviewIfSignedIn()
+            delay(30_000L)
+        }
     }
 
     val tabOrder = remember { listOf("home", "blocks", "focus", "partner", "partner_hub") }
@@ -171,14 +197,21 @@ fun QaydAppRoot(
                         )
                         Spacer(Modifier.width(10.dp))
                         Column {
-                            Text("قَيد — شريك الأمان", color = p.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.ExtraBold)
+                            Text("قيد — شريك الأمان", color = p.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.ExtraBold)
                             Text("وضع استقبال الطلبات فقط", color = p.accentEmerald, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                         }
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        NotificationsGlassBtn(
+                            count = notificationCount,
+                            onClick = {
+                                if (isSignedIn) vm.refreshPartnerOverviewIfSignedIn()
+                                showNotificationsDialog = true
+                            }
+                        )
                         UpdateGlassBtn(
                             status = updateStatus,
                             onClick = { vm.checkForAppUpdate(silent = false) }
@@ -196,11 +229,13 @@ fun QaydAppRoot(
                         overview = overview,
                         busy = busy,
                         isPartnerOnlyShell = true,
+                        accountLocked = vm.isAccountChangeLocked(),
                         onLogin = vm::loginAccount,
                         onSignUp = vm::signUpAccount,
                         onResetPassword = vm::resetAccountPassword,
                         onLogout = vm::logoutAccount,
                         onRefresh = vm::refreshPartnerOverview,
+                        onSilentRefresh = vm::refreshPartnerOverviewIfSignedIn,
                         onRotateKeyNow = vm::rotatePartnerKeyNow,
                         onRespondInvite = vm::respondToInvite,
                         onDecideRequest = vm::decideIncomingRequest,
@@ -233,6 +268,19 @@ fun QaydAppRoot(
                     status = updateStatus,
                     onUpdateNow = vm::installAvailableUpdate,
                     onDismiss = vm::dismissUpdateDialog
+                )
+            }
+            if (showNotificationsDialog) {
+                NotificationsDialog(
+                    overview = overview,
+                    signedIn = isSignedIn,
+                    onDismiss = { showNotificationsDialog = false },
+                    onRefresh = { vm.refreshPartnerOverview() },
+                    onMarkAllRead = vm::markAllAlertsRead,
+                    onOpenPartnerHub = {
+                        showNotificationsDialog = false
+                        vm.refreshPartnerOverview()
+                    }
                 )
             }
         }
@@ -268,17 +316,17 @@ fun QaydAppRoot(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Image(
                         painter = painterResource(R.drawable.qayd_app_icon),
-                        contentDescription = "قَيد",
+                        contentDescription = "قيد",
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(38.dp)
                             .clip(RoundedCornerShape(12.dp))
                     )
-                    Spacer(Modifier.width(10.dp))
+                    Spacer(Modifier.width(8.dp))
                     Column {
                         Text(
-                            text = "قَيد",
+                            text = "قيد",
                             color = p.textPrimary,
-                            fontSize = 18.sp,
+                            fontSize = 17.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
                         val activeText = when {
@@ -308,7 +356,7 @@ fun QaydAppRoot(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     val lockText = if (pending.isNotEmpty()) "${pending.size} معلّق" else if (health.lockArmed) "مقفلة" else "مفتوحة"
                     Row(
@@ -317,19 +365,26 @@ fun QaydAppRoot(
                             .background(p.chipBg)
                             .border(1.dp, p.glassBorder, CircleShape)
                             .clickable { selectedTab = "partner" }
-                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(7.dp)
+                                .size(6.dp)
                                 .clip(CircleShape)
                                 .background(if (health.lockArmed) p.accentEmerald else p.amber)
                         )
-                        Spacer(Modifier.width(5.dp))
-                        Text(lockText, color = p.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.width(4.dp))
+                        Text(lockText, color = p.textPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
                     }
 
+                    NotificationsGlassBtn(
+                        count = notificationCount,
+                        onClick = {
+                            if (isSignedIn) vm.refreshPartnerOverviewIfSignedIn()
+                            showNotificationsDialog = true
+                        }
+                    )
                     UpdateGlassBtn(
                         status = updateStatus,
                         onClick = { vm.checkForAppUpdate(silent = false) }
@@ -414,11 +469,13 @@ fun QaydAppRoot(
                             overview = overview,
                             busy = busy,
                             isPartnerOnlyShell = false,
+                            accountLocked = vm.isAccountChangeLocked(),
                             onLogin = vm::loginAccount,
                             onSignUp = vm::signUpAccount,
                             onResetPassword = vm::resetAccountPassword,
                             onLogout = vm::logoutAccount,
                             onRefresh = vm::refreshPartnerOverview,
+                            onSilentRefresh = vm::refreshPartnerOverviewIfSignedIn,
                             onRotateKeyNow = vm::rotatePartnerKeyNow,
                             onRespondInvite = vm::respondToInvite,
                             onDecideRequest = vm::decideIncomingRequest,
@@ -519,6 +576,22 @@ fun QaydAppRoot(
             )
         }
 
+        if (showNotificationsDialog) {
+            NotificationsDialog(
+                overview = overview,
+                signedIn = isSignedIn,
+                onDismiss = { showNotificationsDialog = false },
+                onRefresh = { vm.refreshPartnerOverview() },
+                onMarkAllRead = vm::markAllAlertsRead,
+                onOpenPartnerHub = {
+                    showNotificationsDialog = false
+                    previousTab = selectedTab
+                    selectedTab = "partner_hub"
+                    vm.refreshPartnerOverview()
+                }
+            )
+        }
+
         // Separate full-screen account sign-in, sign-up & confirmation modal sheet
         AnimatedVisibility(
             visible = showPartnerAuthScreen,
@@ -548,6 +621,219 @@ fun QaydAppRoot(
 }
 
 @Composable
+private fun NotificationsGlassBtn(
+    count: Int,
+    onClick: () -> Unit
+) {
+    val p = LocalQaydPalette.current
+    val hasNotifications = count > 0
+    val pulseTransition = rememberInfiniteTransition(label = "notif_pulse")
+    val pulse by pulseTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "notif_pulse_val"
+    )
+
+    Box(
+        modifier = Modifier.size(34.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        // Soft pulsing emerald halo ring when notifications exist
+        if (hasNotifications) {
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .graphicsLayer {
+                        val s = 1f + pulse * 0.24f
+                        scaleX = s
+                        scaleY = s
+                        alpha = 0.55f * (1f - pulse * 0.7f)
+                    }
+                    .clip(CircleShape)
+                    .background(p.accentEmerald.copy(alpha = 0.45f))
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(
+                    if (hasNotifications) p.accentEmerald.copy(alpha = 0.14f + pulse * 0.18f) else p.chipBg
+                )
+                .border(
+                    width = if (hasNotifications) 1.5.dp else 1.dp,
+                    color = if (hasNotifications) p.accentEmerald.copy(alpha = 0.55f + pulse * 0.45f) else p.glassBorder,
+                    shape = CircleShape
+                )
+                .liquidClickable(pressedScale = 0.90f, onClick = onClick),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = if (hasNotifications) Icons.Rounded.NotificationsActive else Icons.Rounded.Notifications,
+                contentDescription = "الإشعارات",
+                tint = if (hasNotifications) p.accentEmerald else p.textPrimary,
+                modifier = Modifier.size(17.dp)
+            )
+        }
+        if (hasNotifications) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .clip(CircleShape)
+                    .background(p.accentEmerald)
+                    .border(1.dp, if (p.isDark) Color(0xFF0A1424) else Color.White, CircleShape)
+                    .padding(horizontal = 4.dp, vertical = 0.5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (count > 9) "9+" else count.toString(),
+                    color = Color.White,
+                    fontSize = 8.5.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NotificationsDialog(
+    overview: PartnerOverview,
+    signedIn: Boolean,
+    onDismiss: () -> Unit,
+    onRefresh: () -> Unit,
+    onMarkAllRead: () -> Unit,
+    onOpenPartnerHub: () -> Unit
+) {
+    val p = LocalQaydPalette.current
+    val unreadAlerts = overview.alerts.filter { !it.isRead }
+    val totalCount = overview.invites.size + overview.pendingRequests.size + unreadAlerts.size
+
+    QaydGlassDialog(
+        title = "الإشعارات والتنبيهات",
+        subtitle = if (totalCount > 0) "لديك $totalCount إشعار غير مقروء" else "لا توجد إشعارات جديدة",
+        onDismiss = onDismiss,
+        maxContentHeight = 460.dp,
+        footer = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                PillButton("إغلاق", onClick = onDismiss, tone = PillTone.SOFT, modifier = Modifier.weight(1f))
+                if (signedIn) {
+                    PillButton("لوحة الشريك", onClick = onOpenPartnerHub, tone = PillTone.EMERALD, modifier = Modifier.weight(1.3f))
+                }
+            }
+        }
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (!signedIn) {
+                Text(
+                    "سجّل الدخول بحساب قيد من صفحة شريك الأمان لتصلك إشعارات الطلبات والتنبيهات هنا.",
+                    color = p.textSecondary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 19.sp
+                )
+            } else if (overview.invites.isEmpty() && overview.pendingRequests.isEmpty() && overview.alerts.isEmpty()) {
+                Text(
+                    "كل شيء هادئ الآن — لا توجد دعوات أو طلبات أو تنبيهات.",
+                    color = p.textMuted,
+                    fontSize = 12.5.sp
+                )
+                PillButton("تحديث الآن", onClick = onRefresh, tone = PillTone.SOFT, compact = true)
+            } else {
+                if (overview.invites.isNotEmpty()) {
+                    Text("دعوات الربط (${overview.invites.size})", color = p.accentViolet, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                    overview.invites.forEach { inv ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(p.accentViolet.copy(alpha = 0.12f))
+                                .border(1.dp, p.accentViolet.copy(alpha = 0.30f), RoundedCornerShape(14.dp))
+                                .liquidClickable(pressedScale = 0.98f, onClick = onOpenPartnerHub)
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            LiquidIconBadge(Icons.Rounded.Groups, p.accentViolet, size = 32.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(inv.deviceName, color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                Text(inv.ownerEmail, color = p.textMuted, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+
+                if (overview.pendingRequests.isNotEmpty()) {
+                    Text("طلبات تنتظر قرارك (${overview.pendingRequests.size})", color = p.accentEmerald, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                    overview.pendingRequests.forEach { req ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(p.accentEmerald.copy(alpha = 0.12f))
+                                .border(1.dp, p.accentEmerald.copy(alpha = 0.32f), RoundedCornerShape(14.dp))
+                                .liquidClickable(pressedScale = 0.98f, onClick = onOpenPartnerHub)
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            LiquidIconBadge(Icons.Rounded.NotificationsActive, p.accentEmerald, size = 32.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(req.actionLabel, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                                Text("${req.deviceName} · ${req.requestCode}", color = p.textMuted, fontSize = 10.5.sp)
+                            }
+                        }
+                    }
+                }
+
+                if (overview.alerts.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("التنبيهات الأمنية (${overview.alerts.size})", color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        if (unreadAlerts.isNotEmpty()) {
+                            TextButton(onClick = onMarkAllRead) {
+                                Text("تحديد كمقروء", color = p.accentEmerald, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    overview.alerts.take(15).forEach { a ->
+                        val tint = if (a.severity == "critical") p.danger else if (a.severity == "info") p.accentSky else p.amber
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (!a.isRead) p.accentEmerald.copy(alpha = 0.08f) else p.chipBg)
+                                .border(1.dp, if (!a.isRead) p.accentEmerald.copy(alpha = 0.32f) else p.glassBorderSoft, RoundedCornerShape(14.dp))
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            LiquidIconBadge(Icons.Rounded.NotificationsActive, tint, size = 30.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(a.title, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                                Text("${a.deviceName}: ${a.body}", color = p.textSecondary, fontSize = 11.sp, lineHeight = 16.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun UpdateGlassBtn(
     status: UpdateStatus,
     onClick: () -> Unit
@@ -555,7 +841,7 @@ private fun UpdateGlassBtn(
     val p = LocalQaydPalette.current
     Box(
         modifier = Modifier
-            .size(34.dp)
+            .size(32.dp)
             .clip(CircleShape)
             .background(p.chipBg)
             .border(
@@ -570,14 +856,14 @@ private fun UpdateGlassBtn(
             CircularProgressIndicator(
                 color = p.accentEmerald,
                 strokeWidth = 2.dp,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(15.dp)
             )
         } else {
             Icon(
                 Icons.Rounded.SystemUpdateAlt,
                 contentDescription = "التحقق من التحديثات",
                 tint = if (status.updateAvailable && status.verified) p.accentEmerald else p.textPrimary,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(17.dp)
             )
         }
         if (status.updateAvailable && status.verified && !status.checking) {
@@ -585,7 +871,7 @@ private fun UpdateGlassBtn(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(4.dp)
-                    .size(8.dp)
+                    .size(7.dp)
                     .clip(CircleShape)
                     .background(p.accentEmerald)
                     .border(1.dp, p.chipBg, CircleShape)
@@ -741,13 +1027,13 @@ private fun CircleGlassBtn(
     val p = LocalQaydPalette.current
     Box(
         modifier = Modifier
-            .size(34.dp)
+            .size(32.dp)
             .clip(CircleShape)
             .background(p.chipBg)
             .border(1.dp, p.glassBorder, CircleShape)
             .liquidClickable(pressedScale = 0.90f, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        Icon(icon, contentDescription = contentDescription, tint = p.textPrimary, modifier = Modifier.size(18.dp))
+        Icon(icon, contentDescription = contentDescription, tint = p.textPrimary, modifier = Modifier.size(17.dp))
     }
 }
