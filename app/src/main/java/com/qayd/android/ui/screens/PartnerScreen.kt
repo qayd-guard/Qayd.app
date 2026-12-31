@@ -136,18 +136,6 @@ fun PartnerScreen(
         }
     }
 
-    // Auto-poll Supabase while waiting for partner invite acceptance or pending decisions
-    val shouldAutoSync = acc.deviceTokenEnc.isNotBlank() && (
-        acc.partnerLinkStatus == "pending" ||
-            (acc.mode == AccountabilityMode.MOBILE_APP && pending.isNotEmpty())
-        )
-    LaunchedEffect(shouldAutoSync) {
-        while (shouldAutoSync) {
-            delay(8_000)
-            onSyncNow()
-        }
-    }
-
     fun modeTitle(m: AccountabilityMode): String = when (m) {
         AccountabilityMode.MOBILE_APP -> "تطبيق قَيد"
         AccountabilityMode.PARTNER_PIN -> "رمز شريك الأمان"
@@ -654,7 +642,7 @@ fun PartnerScreen(
                                 }
                                 if (acc.mode == AccountabilityMode.MOBILE_APP) {
                                     Spacer(Modifier.height(6.dp))
-                                    Text("بانتظار ضغط الشريك على «سماح» أو «رفض» في جواله.", color = p.accentSky, fontSize = 11.5.sp)
+                                    Text("تتم المزامنة والتنفيذ تلقائياً خلال ثوانٍ فور قرار الشريك.", color = p.accentSky, fontSize = 11.5.sp)
                                     Spacer(Modifier.height(8.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         PillButton("تحقق من القرار", onClick = onSyncNow, compact = true, enabled = !busy)

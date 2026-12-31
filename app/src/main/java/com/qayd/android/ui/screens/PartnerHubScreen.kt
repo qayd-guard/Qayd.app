@@ -119,7 +119,7 @@ fun PartnerHubScreen(
     // Gentle foreground poll so Samsung/Doze FCM delays never stall incoming requests
     LaunchedEffect(signedIn) {
         while (signedIn) {
-            delay(6_000)
+            delay(3_500)
             onSilentRefresh()
         }
     }

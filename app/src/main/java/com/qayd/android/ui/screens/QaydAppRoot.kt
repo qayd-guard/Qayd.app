@@ -77,11 +77,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.qayd.android.R
 import com.qayd.android.core.cloud.PartnerOverview
 import com.qayd.android.core.model.AccountabilityMode
 import com.qayd.android.core.model.AppRole
 import com.qayd.android.core.security.UpdateStatus
+import com.qayd.android.service.QaydFirebaseMessagingService
 import com.qayd.android.ui.PendingSendConfirm
 import com.qayd.android.ui.QaydViewModel
 import com.qayd.android.ui.components.AuroraBackdrop
@@ -144,14 +148,44 @@ fun QaydAppRoot(
         mutableStateOf(!isPartnerOnly && !cfg.onboardingCompleted)
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     val isSignedIn = cfg.accountability.ownerAccountEmail.isNotBlank()
+    val hasDeviceToken = cfg.accountability.deviceTokenEnc.isNotBlank()
+    val fastSyncNeeded = !isPartnerOnly && hasDeviceToken && (
+        cfg.accountability.partnerLinkStatus == "pending" ||
+            (cfg.accountability.mode == AccountabilityMode.MOBILE_APP && pending.isNotEmpty())
+        )
+    val idleActiveSync = !isPartnerOnly && hasDeviceToken && cfg.accountability.partnerLinkStatus == "active"
     val unreadAlertsCount = overview.alerts.count { !it.isRead }
     val notificationCount = overview.invites.size + overview.pendingRequests.size + unreadAlertsCount
 
-    LaunchedEffect(isSignedIn) {
-        while (isSignedIn) {
-            vm.refreshPartnerOverviewIfSignedIn()
-            delay(30_000L)
+    LaunchedEffect(isSignedIn, lifecycleOwner) {
+        if (!isSignedIn) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                vm.refreshPartnerOverviewIfSignedIn()
+                delay(20_000L)
+            }
+        }
+    }
+
+    // Instant automatic sync for protected device decisions & link status across ALL tabs
+    LaunchedEffect(hasDeviceToken, fastSyncNeeded, idleActiveSync, lifecycleOwner) {
+        if (isPartnerOnly || !hasDeviceToken || (!fastSyncNeeded && !idleActiveSync)) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val intervalMs = if (fastSyncNeeded) 2_500L else 15_000L
+            while (true) {
+                vm.syncProtectedDeviceSilent()
+                delay(intervalMs)
+            }
+        }
+    }
+
+    // Immediately pull partner decisions/link changes whenever an FCM push arrives
+    LaunchedEffect(hasDeviceToken, isPartnerOnly) {
+        if (isPartnerOnly || !hasDeviceToken) return@LaunchedEffect
+        QaydFirebaseMessagingService.pushEvents.collect {
+            vm.syncProtectedDeviceSilent()
         }
     }
 

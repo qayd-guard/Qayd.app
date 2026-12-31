@@ -87,7 +87,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         vm.refreshHealth()
         vm.loadInstalledApps()
-        vm.syncProtectedDeviceNow()
+        vm.syncProtectedDeviceSilent()
         vm.refreshPartnerOverviewIfSignedIn()
     }
 

@@ -1526,60 +1526,89 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
         requestPartnerAction("UNLINK_PARTNER", "فك ارتباط شريك الأمان بهذا الهاتف")
     }
 
+    private var syncProtectedInFlight = false
+
+    fun syncProtectedDeviceSilent() {
+        syncProtectedDevice(silent = true)
+    }
+
     fun syncProtectedDeviceNow() {
+        syncProtectedDevice(silent = false)
+    }
+
+    private fun syncProtectedDevice(silent: Boolean) {
         val cfg = store.get()
         if (cfg.accountability.deviceTokenEnc.isBlank()) return
+        if (syncProtectedInFlight || (silent && _busy.value)) return
         viewModelScope.launch {
-            _busy.value = true
-            val resp = cloud.syncProtectedDevice()
-            _busy.value = false
-            if (!resp.ok || !resp.json.optBoolean("ok", false)) return@launch
-
-            val link = resp.json.optJSONObject("link")
-            if (link != null) {
-                val transition = cloud.applyLinkUpdateFromSync(link)
-                if (transition == "activated") {
-                    DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
-                    showToast("شريك الأمان مرتبط الآن — تم تفعيل القفل والحماية ✓")
-                    if (!accountability.hasRecoveryCode()) regenerateRecoveryCodeToPartner()
+            syncProtectedInFlight = true
+            if (!silent) _busy.value = true
+            try {
+                val resp = cloud.syncProtectedDevice()
+                if (!resp.ok || !resp.json.optBoolean("ok", false)) {
+                    if (!silent) showToast("تعذّر التحقق الآن — تحقق من اتصال الإنترنت.")
+                    return@launch
                 }
-            }
 
-            val decisions = resp.json.optJSONArray("decisions")
-            if (decisions != null) {
-                for (i in 0 until decisions.length()) {
-                    val d = decisions.optJSONObject(i) ?: continue
-                    val reqCode = d.optString("requestCode")
-                    val status = d.optString("status")
-                    val res = accountability.consumeRemoteDecision(
-                        requestCode = reqCode,
-                        actionType = d.optString("actionType"),
-                        targetSha256 = d.optString("targetSha256"),
-                        status = status,
-                        signatureP1363B64 = d.optString("signatureP1363B64"),
-                        decidedAtEpochSec = d.optLong("decidedAt")
-                    )
-                    if (!res.ok || res.challenge == null) {
-                        if (status == "expired") cloud.markDecisionConsumed(reqCode)
-                        continue
-                    }
-                    when (status) {
-                        "approved" -> {
-                            executeApprovedChallenge(res.challenge)
-                            cloud.markDecisionConsumed(reqCode)
-                        }
-                        "denied" -> {
-                            cloud.markDecisionConsumed(reqCode)
-                            showToast("رفض شريك الأمان الطلب: ${res.challenge.detail}")
-                        }
-                        "expired" -> {
-                            cloud.markDecisionConsumed(reqCode)
-                            showToast("انتهت مهلة انتظار الطلب: ${res.challenge.detail}")
-                        }
+                var handledAny = false
+                val link = resp.json.optJSONObject("link")
+                if (link != null) {
+                    val transition = cloud.applyLinkUpdateFromSync(link)
+                    if (transition == "activated") {
+                        handledAny = true
+                        DeviceAdminPolicyHelper.applyMaximumLockIfOwner(app, store.get())
+                        showToast("شريك الأمان مرتبط الآن — تم تفعيل القفل والحماية ✓")
+                        if (!accountability.hasRecoveryCode()) regenerateRecoveryCodeToPartner()
+                    } else if (transition == "revoked") {
+                        handledAny = true
+                        store.savePending(emptyList())
+                        showToast("تم فك ارتباط شريك الأمان من قِبل الشريك.")
                     }
                 }
+
+                val decisions = resp.json.optJSONArray("decisions")
+                if (decisions != null) {
+                    for (i in 0 until decisions.length()) {
+                        val d = decisions.optJSONObject(i) ?: continue
+                        val reqCode = d.optString("requestCode")
+                        val status = d.optString("status")
+                        val res = accountability.consumeRemoteDecision(
+                            requestCode = reqCode,
+                            actionType = d.optString("actionType"),
+                            targetSha256 = d.optString("targetSha256"),
+                            status = status,
+                            signatureP1363B64 = d.optString("signatureP1363B64"),
+                            decidedAtEpochSec = d.optLong("decidedAt")
+                        )
+                        if (!res.ok || res.challenge == null) {
+                            if (status == "expired") cloud.markDecisionConsumed(reqCode)
+                            continue
+                        }
+                        handledAny = true
+                        when (status) {
+                            "approved" -> {
+                                executeApprovedChallenge(res.challenge)
+                                cloud.markDecisionConsumed(reqCode)
+                            }
+                            "denied" -> {
+                                cloud.markDecisionConsumed(reqCode)
+                                showToast("رفض شريك الأمان الطلب: ${res.challenge.detail}")
+                            }
+                            "expired" -> {
+                                cloud.markDecisionConsumed(reqCode)
+                                showToast("انتهت مهلة انتظار الطلب: ${res.challenge.detail}")
+                            }
+                        }
+                    }
+                }
+                refreshHealth()
+                if (!silent && !handledAny) {
+                    showToast("الحالة محدّثة — لا توجد قرارات جديدة بعد.")
+                }
+            } finally {
+                syncProtectedInFlight = false
+                if (!silent) _busy.value = false
             }
-            refreshHealth()
         }
     }
 
