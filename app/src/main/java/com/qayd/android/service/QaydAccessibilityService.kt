@@ -741,21 +741,13 @@ class QaydAccessibilityService : AccessibilityService() {
             return false
         }
 
-        // 3. Settings screens (Samsung One UI App Info / SubSettings / SpaActivity / Accessibility / Storage)
+        // 3. Settings screens (Samsung One UI App Info / SubSettings / SpaActivity / Appear on top / Accessibility / Storage)
         if (isSettings) {
-            val isTopLevelHome = (cls.endsWith("Settings") || cls.endsWith("SettingsHomepageActivity")) &&
-                !cls.contains("SubSettings") && !cls.contains("Details") && !cls.contains("AppInfo") && !cls.contains("SpaActivity")
+            val isTopLevelHome = cls in TOP_LEVEL_SETTINGS_ACTIVITIES
 
             if (!isTopLevelHome) {
                 val isCriticalSettingsScreen =
-                    cls.contains("InstalledAppDetails", ignoreCase = true) ||
-                        cls.contains("AppInfo", ignoreCase = true) ||
-                        cls.contains("AppDetails", ignoreCase = true) ||
-                        cls.contains("ApplicationDetails", ignoreCase = true) ||
-                        cls.contains("AppStorageSettings", ignoreCase = true) ||
-                        cls.contains("ToggleAccessibilityService", ignoreCase = true) ||
-                        cls.contains("AccessibilityService", ignoreCase = true) ||
-                        cls.contains("DeviceAdmin", ignoreCase = true)
+                    CRITICAL_SETTINGS_CLASS_REGEX.containsMatchIn(cls)
 
                 val checkUnknownSources = SelfUpdateGuard.isUnknownSourcesWindowActive()
 
@@ -768,11 +760,11 @@ class QaydAccessibilityService : AccessibilityService() {
                     return true
                 }
 
-                // Single bounded BFS pass over the active Settings window (replaces 69+ Binder IPC calls!)
+                // Single bounded BFS pass prioritizing TOP (header/title) & BOTTOM (One UI floating action bar!)
                 val scan = scanTamperSinglePass(
                     roots = roots,
                     initialNorm = eventTextNorm,
-                    maxNodes = 70,
+                    maxNodes = 140,
                     stopWhenQaydFound = isCriticalSettingsScreen && !checkUnknownSources,
                     stopWhenQaydAndDanger = !checkUnknownSources
                 )
@@ -813,11 +805,25 @@ class QaydAccessibilityService : AccessibilityService() {
     )
 
     private fun collectPrimaryTamperRoots(pkg: String): List<AccessibilityNodeInfo> {
+        val list = ArrayList<AccessibilityNodeInfo>(3)
         val active = rootInActiveWindow
-        if (active != null && active.packageName?.toString() == pkg) {
-            return listOf(active)
+        if (active != null && active.packageName?.toString() != packageName) {
+            list.add(active)
         }
-        return collectCandidateRoots(pkg).take(2)
+        // Include sibling Settings/PackageInstaller windows (e.g. Samsung One UI floating bottom bar / dialogs)
+        runCatching {
+            val ws = windows
+            if (ws != null && ws.size > 1) {
+                ws.forEach { w ->
+                    val r = w.root ?: return@forEach
+                    val rPkg = r.packageName?.toString() ?: return@forEach
+                    if (rPkg != packageName && (rPkg == pkg || rPkg in DomainRules.SETTINGS_PACKAGES || rPkg in DomainRules.PACKAGE_INSTALLER_PACKAGES)) {
+                        if (r !in list) list.add(r)
+                    }
+                }
+            }
+        }
+        return list.take(3)
     }
 
     private fun scanTamperSinglePass(
@@ -833,13 +839,13 @@ class QaydAccessibilityService : AccessibilityService() {
             return TamperScanResult(foundQayd, foundDanger, initialNorm)
         }
 
-        val sb = StringBuilder(512)
+        val sb = StringBuilder(768)
         if (initialNorm.isNotEmpty()) sb.append(initialNorm).append(' ')
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         roots.forEach { queue.addLast(it) }
         var visited = 0
 
-        while (queue.isNotEmpty() && visited < maxNodes && sb.length < 3072) {
+        while (queue.isNotEmpty() && visited < maxNodes && sb.length < 4096) {
             val node = queue.removeFirst()
             visited++
             var nodeChunk = ""
@@ -861,9 +867,17 @@ class QaydAccessibilityService : AccessibilityService() {
                 }
             }
             val count = node.childCount
-            for (i in 0 until count) {
-                val child = node.getChild(i) ?: continue
-                if (visited + queue.size < maxNodes) queue.addLast(child)
+            if (count > 0) {
+                // Prioritize FIRST 3 children (top App Info header) & LAST 3 children (One UI floating bottom bar!)
+                val order = if (count <= 6) {
+                    (0 until count)
+                } else {
+                    listOf(0, 1, 2, count - 1, count - 2, count - 3) + (3 until (count - 3))
+                }
+                for (i in order) {
+                    val child = node.getChild(i) ?: continue
+                    if (visited + queue.size < maxNodes) queue.addLast(child)
+                }
             }
         }
         return TamperScanResult(foundQayd, foundDanger, sb.toString())
@@ -1527,13 +1541,29 @@ class QaydAccessibilityService : AccessibilityService() {
             "بحث"
         )
 
+        private val TOP_LEVEL_SETTINGS_ACTIVITIES = setOf(
+            "com.android.settings.Settings",
+            "com.android.settings.homepage.SettingsHomepageActivity",
+            "com.samsung.android.settings.Settings",
+            "com.samsung.android.settings.homepage.SettingsHomepageActivity"
+        )
+
+        private val CRITICAL_SETTINGS_CLASS_REGEX = Regex(
+            """InstalledAppDetails|AppInfo|AppDetails|ApplicationDetails|AppStorageSettings|DrawOverlay|OverlaySettings|AppDrawOverlay|AppearOnTop|SystemAlertWindow|ToggleAccessibilityService|AccessibilityService|DeviceAdmin|AppNotification|ManageSpace|SpecialAccess|UsageAccess""",
+            RegexOption.IGNORE_CASE
+        )
+
         private val TAMPER_NORM_TOKENS = listOf(
             "الغاء التثبيت", "الغاء تثبيت", "uninstall", "archive", "ارشفه",
             "ايقاف اجباري", "فرض الايقاف", "force stop",
             "مسح البيانات", "clear data", "clear storage", "مسح التخزين", "محو البيانات",
             "تعطيل", "disable", "حذف", "delete", "ازاله", "remove",
             "امكانيه الوصول", "تسهيل الاستخدام", "accessibility",
-            "معلومات التطبيق", "app info", "استخدام قيد", "use qayd", "turn off", "ايقاف التشغيل"
+            "معلومات التطبيق", "app info", "الضبط كالتطبيق الافتراضي",
+            "الظهور في الاعلي", "الظهور فوق", "appear on top", "display over other apps", "السماح بالظهور",
+            "استخدام قيد", "use qayd", "turn off", "ايقاف التشغيل",
+            "اداره التطبيق في حال عدم استخدامه", "manage app if unused",
+            "عدم السماح", "don t allow"
         )
 
         private val SNAPCHAT_BLOCKED_LABELS = setOf(

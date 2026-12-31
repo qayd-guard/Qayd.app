@@ -229,4 +229,14 @@ class SecurityHardeningTest {
         assertFalse(map.containsKey("com.mi.globalbrowser"))
         assertFalse(map.containsKey("com.chrome.beta"))
     }
+
+    @Test
+    fun samsungOneUiAppInfoAndOverlayStringsNormalizeForTamperGuard() {
+        assertEquals("معلومات التطبيق", com.qayd.android.core.model.KeywordMatcher.normalizeText("معلومات التطبيق"))
+        assertEquals("الظهور في الاعلي", com.qayd.android.core.model.KeywordMatcher.normalizeText("الظهور في الأعلى"))
+        assertEquals("الغاء التثبيت", com.qayd.android.core.model.KeywordMatcher.normalizeText("إلغاء التثبيت"))
+        assertEquals("ايقاف اجباري", com.qayd.android.core.model.KeywordMatcher.normalizeText("إيقاف إجباري"))
+        assertEquals("قيد", com.qayd.android.core.model.KeywordMatcher.normalizeText("قَيد"))
+        assertEquals("اداره التطبيق في حال عدم استخدامه", com.qayd.android.core.model.KeywordMatcher.normalizeText("إدارة التطبيق في حال عدم استخدامه"))
+    }
 }
