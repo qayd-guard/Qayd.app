@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Browser
@@ -23,6 +24,7 @@ import com.qayd.android.core.model.FocusEvaluator
 import com.qayd.android.core.model.InAppBrowserDetector
 import com.qayd.android.core.model.KeywordMatcher
 import com.qayd.android.core.model.QaydConfig
+import com.qayd.android.core.model.TelegramSearchDetector
 import com.qayd.android.core.security.ClockGuard
 import com.qayd.android.core.security.SelfUpdateGuard
 import com.qayd.android.receiver.QaydPackageReceiver
@@ -44,6 +46,7 @@ private sealed class BlockRecovery {
         val signature: String,
         val closeViewId: String? = null
     ) : BlockRecovery()
+    data class CloseTelegramSearch(val pkg: String) : BlockRecovery()
 }
 
 /**
@@ -102,6 +105,7 @@ class QaydAccessibilityService : AccessibilityService() {
     private var lastBlockKey = ""
     private var lastTreeScanAt = 0L
     private var lastInAppBrowserScanAt = 0L
+    private var lastTelegramSearchScanAt = 0L
     private var lastActivityPkg: String = ""
     private var lastActivityClass: String = ""
     private var lastBrowserPkg: String? = null
@@ -1318,35 +1322,31 @@ class QaydAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Telegram Global Search (allows in-chat message search when clearly inside a single chat)
+        // Telegram Global Search (hardened: detects Arabic/EN tabs & headers even without keyboard/focus,
+        // clears query + closes ActionBar search directly, verifies closure with double-Back + Home fallback!)
         if (cfg.blockTelegramSearch && DomainRules.TELEGRAM_REGEX.containsMatchIn(pkg)) {
-            val isLocalChatSearch = hint.contains("messages") ||
-                hint.contains("in this chat") ||
-                hint.contains("في الرسائل") ||
-                hint.contains("في هذه المحادثة") ||
-                label.contains("search messages") ||
-                label.contains("بحث في الرسائل")
-
-            if (!isLocalChatSearch) {
-                val root = rootInActiveWindow
-                val hasGlobalHeader = root != null && TELEGRAM_GLOBAL_SEARCH_TOKENS.any { token ->
-                    nodeMatchesText(root, token)
-                }
-                val clickedGlobalTab = isInteract && label in TELEGRAM_GLOBAL_TAB_LABELS
-                val isGlobalSearchInputTyping = event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
-                    (cls.contains("EditText", ignoreCase = true) || viewId.contains("search")) &&
-                    (hint == "search" || hint == "بحث" || hint.isEmpty()) &&
-                    hasGlobalHeader
-
-                if (hasGlobalHeader || clickedGlobalTab || isGlobalSearchInputTyping) {
-                    // Only block on hasGlobalHeader if there is also an EditText/search active on screen
-                    val searchActive = clickedGlobalTab || isGlobalSearchInputTyping ||
-                        cls.contains("EditText", ignoreCase = true) ||
-                        (root != null && hasFocusedEditText(root))
-                    if (searchActive) {
-                        triggerBlockInstant(app, cfg, pkg, "بحث تيليجرام", "تم حظر البحث العام داخل تيليجرام.", inAppBack("tg_search"), false)
-                        return true
-                    }
+            val isInstantTgEvent = event.eventType in setOf(
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+                AccessibilityEvent.TYPE_VIEW_CLICKED,
+                AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
+                AccessibilityEvent.TYPE_VIEW_FOCUSED,
+                AccessibilityEvent.TYPE_VIEW_SELECTED,
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+            )
+            val nowTg = System.currentTimeMillis()
+            if (isInstantTgEvent || nowTg - lastTelegramSearchScanAt >= 120L) {
+                lastTelegramSearchScanAt = nowTg
+                if (isTelegramGlobalSearchDetected(pkg, event, label, hint, isInteract)) {
+                    triggerBlockInstant(
+                        app = app,
+                        cfg = cfg,
+                        pkg = pkg,
+                        category = "بحث تيليجرام",
+                        detail = "تم حظر البحث العام داخل تيليجرام ومسح نتائجه.",
+                        recovery = BlockRecovery.CloseTelegramSearch(pkg),
+                        isTamper = false
+                    )
+                    return true
                 }
             }
         }
@@ -1374,12 +1374,18 @@ class QaydAccessibilityService : AccessibilityService() {
             is BlockRecovery.GoHome -> "إغلاق"
             is BlockRecovery.RedirectBrowserTab -> "العودة"
             is BlockRecovery.BackWithLoopGuard -> "العودة"
+            is BlockRecovery.CloseTelegramSearch -> "العودة"
         }
 
         // For RedirectBrowserTab (e.g. image/video search -> "All" tab), navigate the tab cleanly
         // immediately so the user lands straight on the safe page the moment they dismiss!
         if (recovery is BlockRecovery.RedirectBrowserTab) {
             redirectBrowserTab(recovery.browserPkg, recovery.targetUrl)
+        }
+        // For Telegram Global Search, immediately wipe the query & close the search bar behind the
+        // overlay so search results can NEVER remain visible when the user returns!
+        if (recovery is BlockRecovery.CloseTelegramSearch) {
+            scrubAndCloseTelegramSearch(recovery.pkg)
         }
 
         // 1. Show touch-swallowing opaque overlay FIRST (synchronously on frame 0!)
@@ -1467,6 +1473,261 @@ class QaydAccessibilityService : AccessibilityService() {
                     }
                 }, 90L)
             }
+            is BlockRecovery.CloseTelegramSearch -> {
+                val pkg = recovery.pkg
+                ignoreEventsUntilMs = System.currentTimeMillis() + 180L
+                scrubAndCloseTelegramSearch(pkg)
+                // Escalating closure verification:
+                //  120ms -> if still open, wipe + Back (hides keyboard if open)
+                //  320ms -> if still open, wipe + 2nd Back (closes search screen)
+                //  560ms -> if STILL stuck on global search, kick Home (zero bypass, zero loop!)
+                mainHandler.postDelayed({
+                    if (!isTelegramGlobalSearchCurrentlyOpen(pkg)) return@postDelayed
+                    scrubAndCloseTelegramSearch(pkg)
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    mainHandler.postDelayed({
+                        if (!isTelegramGlobalSearchCurrentlyOpen(pkg)) return@postDelayed
+                        scrubAndCloseTelegramSearch(pkg)
+                        performGlobalAction(GLOBAL_ACTION_BACK)
+                        mainHandler.postDelayed({
+                            if (isTelegramGlobalSearchCurrentlyOpen(pkg)) {
+                                performGlobalAction(GLOBAL_ACTION_HOME)
+                            }
+                        }, 240L)
+                    }, 200L)
+                }, 120L)
+            }
+        }
+    }
+
+    private fun scanTelegramSearchSignals(
+        pkg: String,
+        eventLabel: String,
+        eventHint: String,
+        eventCls: String,
+        eventType: Int,
+        isInteract: Boolean
+    ): TelegramSearchDetector.ScreenSignals {
+        val dm = resources.displayMetrics
+        val screenH = dm.heightPixels.coerceAtLeast(1)
+        val roots = collectPackageRootsTopFirst(pkg)
+
+        val labelNorm = KeywordMatcher.normalizeText(eventLabel)
+        val hintNorm = KeywordMatcher.normalizeText(eventHint)
+        val screenSb = StringBuilder(512)
+        val rect = Rect()
+
+        var hasTopSearchEdit = false
+        var topEditFocused = false
+        var topEditText = ""
+        var topEditHintNorm = ""
+        var hasSingleChatComposer = false
+        val tabTokens = HashSet<String>(8)
+        var hasGlobalOnlyTab = false
+        var hasRecentCue = false
+        var hasClearAllCue = false
+        var hasSettingsHeader = false
+
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        roots.forEach { queue.addLast(it) }
+        var visited = 0
+        val maxNodes = 140
+
+        while (queue.isNotEmpty() && visited < maxNodes && screenSb.length < 3072) {
+            val node = queue.removeFirst()
+            visited++
+            if (!node.isVisibleToUser) continue
+
+            val cls = node.className?.toString().orEmpty()
+            val vid = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+            val rawText = node.text?.toString()?.trim().orEmpty()
+            val rawCd = node.contentDescription?.toString()?.trim().orEmpty()
+            val nodeHint = node.hintText?.toString()?.trim().orEmpty()
+            val normText = if (rawText.isNotEmpty()) KeywordMatcher.normalizeText(rawText) else ""
+            val normCd = if (rawCd.isNotEmpty()) KeywordMatcher.normalizeText(rawCd) else ""
+            val normHint = if (nodeHint.isNotEmpty()) KeywordMatcher.normalizeText(nodeHint) else ""
+
+            if (normText.isNotEmpty()) screenSb.append(normText).append(' ')
+            if (normCd.isNotEmpty()) screenSb.append(normCd).append(' ')
+
+            val checkToken = normText.ifEmpty { normCd }
+            if (checkToken.isNotEmpty() && checkToken.length <= 40) {
+                if (TelegramSearchDetector.isSearchTabToken(checkToken)) {
+                    tabTokens.add(checkToken)
+                }
+                if (TelegramSearchDetector.isGlobalOnlyTabToken(checkToken)) {
+                    hasGlobalOnlyTab = true
+                }
+                if (TelegramSearchDetector.isRecentCue(checkToken)) {
+                    hasRecentCue = true
+                    if (checkToken.contains("clear all") || checkToken.contains("مسح الكل")) {
+                        hasClearAllCue = true
+                    }
+                }
+                if (TelegramSearchDetector.isSettingsHeaderCue(checkToken)) {
+                    hasSettingsHeader = true
+                }
+            }
+
+            if (cls.contains("EditText", ignoreCase = true)) {
+                node.getBoundsInScreen(rect)
+                val isComposerHint = normHint.contains("message") || normHint.contains("رساله") ||
+                    normHint.contains("broadcast") || normHint.contains("بث") ||
+                    normHint.contains("caption") || normHint.contains("تعليق")
+                val isTopSearchPos = rect.height() <= 0 || rect.top < (screenH * 0.25f)
+                val isSearchBar = !isComposerHint && (
+                    TelegramSearchDetector.isSearchHintCue(normHint) ||
+                        TelegramSearchDetector.isLocalChatHint(normHint, "") ||
+                        vid.contains("search") ||
+                        isTopSearchPos
+                    )
+                if (isSearchBar && !hasTopSearchEdit) {
+                    hasTopSearchEdit = true
+                    topEditFocused = node.isFocused
+                    topEditText = if (rawText.equals(nodeHint, ignoreCase = true)) "" else rawText
+                    topEditHintNorm = normHint
+                } else if (isComposerHint || rect.bottom > (screenH * 0.65f)) {
+                    hasSingleChatComposer = true
+                }
+            } else if (!hasSingleChatComposer && checkToken.isNotEmpty() && TelegramSearchDetector.isSingleChatBottomCue(checkToken)) {
+                node.getBoundsInScreen(rect)
+                if (rect.height() > 0 && rect.bottom >= (screenH * 0.80f)) {
+                    hasSingleChatComposer = true
+                }
+            }
+
+            val count = node.childCount
+            for (i in 0 until count) {
+                val child = node.getChild(i) ?: continue
+                if (visited + queue.size < maxNodes) queue.addLast(child)
+            }
+        }
+
+        val clickedSearchOrGlobalTab = isInteract && (
+            TelegramSearchDetector.isGlobalOnlyTabToken(labelNorm) ||
+                TelegramSearchDetector.isSearchHintCue(labelNorm)
+            )
+        val isTypingInSearch = eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
+            (eventCls.contains("EditText", ignoreCase = true) || hintNorm.isEmpty() || TelegramSearchDetector.isSearchHintCue(hintNorm))
+
+        return TelegramSearchDetector.ScreenSignals(
+            screenNorm = screenSb.toString(),
+            hasTopSearchEditText = hasTopSearchEdit,
+            topSearchEditTextFocused = topEditFocused,
+            topSearchEditTextText = topEditText,
+            topSearchEditTextHintNorm = topEditHintNorm,
+            hasSingleChatComposer = hasSingleChatComposer,
+            hasGlobalSearchTabLabelsCount = tabTokens.size,
+            hasGlobalOnlyTabLabel = hasGlobalOnlyTab,
+            hasRecentSectionAndClear = hasRecentCue && hasClearAllCue,
+            hasSettingsHeader = hasSettingsHeader,
+            isLocalChatSearchHint = TelegramSearchDetector.isLocalChatHint(topEditHintNorm.ifEmpty { hintNorm }, labelNorm),
+            clickedSearchIconOrGlobalTab = clickedSearchOrGlobalTab,
+            eventIsTypingInSearchEdit = isTypingInSearch
+        )
+    }
+
+    private fun isTelegramGlobalSearchDetected(
+        pkg: String,
+        event: AccessibilityEvent,
+        label: String,
+        hint: String,
+        isInteract: Boolean
+    ): Boolean {
+        val signals = scanTelegramSearchSignals(
+            pkg = pkg,
+            eventLabel = label,
+            eventHint = hint,
+            eventCls = event.className?.toString().orEmpty(),
+            eventType = event.eventType,
+            isInteract = isInteract
+        )
+        return TelegramSearchDetector.isGlobalSearchActive(signals)
+    }
+
+    private fun isTelegramGlobalSearchCurrentlyOpen(pkg: String): Boolean {
+        val activePkg = rootInActiveWindow?.packageName?.toString()
+        if (activePkg != null && activePkg != packageName && activePkg != pkg) return false
+        val signals = scanTelegramSearchSignals(
+            pkg = pkg,
+            eventLabel = "",
+            eventHint = "",
+            eventCls = "",
+            eventType = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            isInteract = false
+        )
+        return TelegramSearchDetector.isGlobalSearchActive(signals)
+    }
+
+    /**
+     * Immediately clears Telegram's top global-search query text (so search results disappear
+     * even before animations settle) and clicks Telegram's ActionBar Back button to close
+     * the search field + soft keyboard in one clean shot!
+     */
+    private fun scrubAndCloseTelegramSearch(pkg: String) {
+        val dm = resources.displayMetrics
+        val screenH = dm.heightPixels.coerceAtLeast(1)
+        val roots = collectPackageRootsTopFirst(pkg)
+        val rect = Rect()
+
+        var clearedEdit = false
+        var clearBtnNode: AccessibilityNodeInfo? = null
+        var backBtnNode: AccessibilityNodeInfo? = null
+
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        roots.forEach { queue.addLast(it) }
+        var visited = 0
+        val maxNodes = 90
+
+        while (queue.isNotEmpty() && visited < maxNodes) {
+            val node = queue.removeFirst()
+            visited++
+            if (!node.isVisibleToUser) continue
+            node.getBoundsInScreen(rect)
+            val inTopToolbar = rect.height() <= 0 || rect.top < (screenH * 0.24f)
+            if (inTopToolbar) {
+                val cls = node.className?.toString().orEmpty()
+                val cd = node.contentDescription?.toString()?.trim().orEmpty()
+                val hint = node.hintText?.toString()?.trim().orEmpty()
+                val hintNorm = KeywordMatcher.normalizeText(hint)
+
+                if (cls.contains("EditText", ignoreCase = true)) {
+                    val isComposer = hintNorm.contains("message") || hintNorm.contains("رساله") ||
+                        hintNorm.contains("broadcast") || hintNorm.contains("بث")
+                    val isLocalSearch = TelegramSearchDetector.isLocalChatHint(hintNorm, "")
+                    if (!isComposer && !isLocalSearch && !node.text.isNullOrEmpty() && !node.text.toString().equals(hint, ignoreCase = true)) {
+                        val args = Bundle().apply {
+                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                        }
+                        if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                            clearedEdit = true
+                        }
+                    }
+                } else if (cd.isNotEmpty()) {
+                    val cdNorm = KeywordMatcher.normalizeText(cd)
+                    if (clearBtnNode == null && TelegramSearchDetector.CLEAR_BUTTON_CD_REGEX.containsMatchIn(cdNorm)) {
+                        clearBtnNode = node
+                    } else if (backBtnNode == null && TelegramSearchDetector.BACK_BUTTON_CD_REGEX.containsMatchIn(cdNorm)) {
+                        backBtnNode = node
+                    }
+                }
+            }
+            val count = node.childCount
+            for (i in 0 until count) {
+                val child = node.getChild(i) ?: continue
+                if (visited + queue.size < maxNodes) queue.addLast(child)
+            }
+        }
+
+        if (!clearedEdit) {
+            clearBtnNode?.let { btn ->
+                val ok = btn.isClickable && btn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                if (!ok) btn.parent?.let { if (it.isClickable) it.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+            }
+        }
+        backBtnNode?.let { btn ->
+            val ok = btn.isClickable && btn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if (!ok) btn.parent?.let { if (it.isClickable) it.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
         }
     }
 
@@ -1874,19 +2135,6 @@ class QaydAccessibilityService : AccessibilityService() {
 
         private val WA_CHANNEL_LABELS = setOf(
             "find channels", "استكشاف القنوات", "تصفح القنوات", "البحث عن قنوات", "channels", "القنوات"
-        )
-
-        private val TELEGRAM_GLOBAL_SEARCH_TOKENS = listOf(
-            "Global search", "بحث عام", "البحث العام",
-            "Search globally", "بحث عالمي",
-            "Chats and contacts", "الدردشات وجهات الاتصال",
-            "Public posts", "منشورات عامة",
-            "Global results", "نتائج البحث العام"
-        )
-
-        private val TELEGRAM_GLOBAL_TAB_LABELS = setOf(
-            "channels", "القنوات", "قنوات", "posts", "منشورات", "المنشورات",
-            "apps", "التطبيقات", "public", "عام"
         )
 
         @Volatile
