@@ -35,8 +35,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.GppMaybe
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LightMode
@@ -72,12 +74,15 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.invisibleToUser
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qayd.android.R
 import com.qayd.android.core.cloud.PartnerOverview
+import com.qayd.android.core.model.AccountabilityMode
 import com.qayd.android.core.model.AppRole
 import com.qayd.android.core.security.UpdateStatus
+import com.qayd.android.ui.PendingSendConfirm
 import com.qayd.android.ui.QaydViewModel
 import com.qayd.android.ui.components.AuroraBackdrop
 import com.qayd.android.ui.components.FloatingNavCapsule
@@ -116,6 +121,7 @@ fun QaydAppRoot(
     val openAuthTrigger by vm.openAuthScreenTrigger.collectAsState()
     val updateStatus by vm.updateStatus.collectAsState()
     val showUpdateDialog by vm.showUpdateDialog.collectAsState()
+    val pendingSendConfirm by vm.pendingSendConfirm.collectAsState()
 
     if (cfg.appRole == AppRole.UNSET) {
         RoleSelectionScreen(
@@ -604,6 +610,16 @@ fun QaydAppRoot(
             )
         }
 
+        pendingSendConfirm?.let { reqConfirm ->
+            ConfirmSendRequestDialog(
+                request = reqConfirm,
+                mode = cfg.accountability.mode,
+                partnerEmail = cfg.accountability.partnerAccountEmail,
+                onConfirm = vm::confirmPendingSend,
+                onDismiss = vm::dismissPendingSendConfirm
+            )
+        }
+
         // Separate full-screen account sign-in, sign-up & confirmation modal sheet
         AnimatedVisibility(
             visible = showPartnerAuthScreen,
@@ -1062,6 +1078,121 @@ private fun UpdateAvailableDialog(
             }
         }
     )
+}
+
+@Composable
+private fun ConfirmSendRequestDialog(
+    request: PendingSendConfirm,
+    mode: AccountabilityMode,
+    partnerEmail: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val p = LocalQaydPalette.current
+    val isInvite = request is PendingSendConfirm.PartnerInvite
+    val isDestructive = request is PendingSendConfirm.Challenge &&
+        (request.action == "UNINSTALL" || request.action == "UNLINK_PARTNER")
+    val accent = when {
+        isDestructive -> p.danger
+        request.isCritical -> p.amber
+        else -> p.accentEmerald
+    }
+    val title = when {
+        isInvite -> "تأكيد إرسال دعوة الربط"
+        request.isCritical -> "تأكيد إرسال طلب حساس"
+        else -> "هل تريد إرسال هذا الطلب؟"
+    }
+    val subtitle = when {
+        isInvite -> "سيُرسل طلب ربط إلى بريد شريك الأمان"
+        mode == AccountabilityMode.MOBILE_APP && partnerEmail.isNotBlank() ->
+            "سيُرسل إلى شريك الأمان ($partnerEmail)"
+        mode == AccountabilityMode.MOBILE_APP ->
+            "سيُرسل الطلب إلى شريك الأمان للموافقة أو الرفض"
+        mode == AccountabilityMode.PARTNER_PIN ->
+            "سيُضاف للطلبات المعلّقة بانتظار رمز الشريك"
+        else -> "سيبدأ مؤقت التهدئة المحمي لهذا الطلب"
+    }
+    val confirmLabel = when {
+        isInvite -> "نعم، إرسال الدعوة"
+        else -> "نعم، إرسال الطلب"
+    }
+    val hint = if (isInvite) {
+        "تأكد من صحة البريد الإلكتروني قبل الإرسال."
+    } else {
+        "لن يتغيّر أي خيار الآن — ويمكنك إلغاء الطلب في أي وقت قبل الموافقة."
+    }
+
+    QaydGlassDialog(
+        title = title,
+        subtitle = subtitle,
+        onDismiss = onDismiss,
+        footer = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                PillButton(
+                    text = "تراجع",
+                    onClick = onDismiss,
+                    tone = PillTone.SOFT,
+                    modifier = Modifier.weight(1f)
+                )
+                PillButton(
+                    text = confirmLabel,
+                    onClick = onConfirm,
+                    tone = if (isDestructive) PillTone.DANGER else PillTone.EMERALD,
+                    modifier = Modifier.weight(1.4f)
+                )
+            }
+        }
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(58.dp)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = 0.14f))
+                    .border(1.5.dp, accent.copy(alpha = 0.42f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (request.isCritical) Icons.Rounded.GppMaybe else Icons.AutoMirrored.Rounded.Send,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(accent.copy(alpha = 0.08f))
+                    .border(1.dp, accent.copy(alpha = 0.28f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = request.detail,
+                    color = p.textPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 20.sp
+                )
+            }
+            Text(
+                text = hint,
+                color = p.textMuted,
+                fontSize = 11.5.sp,
+                textAlign = TextAlign.Center,
+                lineHeight = 17.sp
+            )
+        }
+    }
 }
 
 @Composable

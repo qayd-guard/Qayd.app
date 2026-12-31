@@ -50,6 +50,29 @@ import java.util.UUID
 
 data class InstalledAppItem(val packageName: String, val label: String)
 
+sealed class PendingSendConfirm {
+    abstract val detail: String
+    abstract val isCritical: Boolean
+
+    data class Challenge(
+        val action: String,
+        override val detail: String,
+        val targetJson: String
+    ) : PendingSendConfirm() {
+        override val isCritical: Boolean
+            get() = action in setOf("UNINSTALL", "UNLINK_PARTNER", "SWITCH_ACCOUNTABILITY_MODE")
+    }
+
+    data class PartnerInvite(
+        val partnerEmail: String,
+        val partnerName: String
+    ) : PendingSendConfirm() {
+        override val detail: String
+            get() = if (partnerName.isNotBlank()) "$partnerName ($partnerEmail)" else partnerEmail
+        override val isCritical: Boolean = false
+    }
+}
+
 sealed class PartnerAuthUiState {
     data object Idle : PartnerAuthUiState()
     data object Working : PartnerAuthUiState()
@@ -202,6 +225,9 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _openAuthScreenTrigger = MutableStateFlow(0)
     val openAuthScreenTrigger: StateFlow<Int> = _openAuthScreenTrigger.asStateFlow()
+
+    private val _pendingSendConfirm = MutableStateFlow<PendingSendConfirm?>(null)
+    val pendingSendConfirm: StateFlow<PendingSendConfirm?> = _pendingSendConfirm.asStateFlow()
 
     private val inFlightChallengeKeys = HashSet<String>()
 
@@ -730,6 +756,42 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun requestPartnerAction(action: String, detail: String, targetJson: String = "") {
         val normTarget = targetJson.ifBlank { "{}" }
+        val key = "$action|$normTarget"
+        if (accountability.findExistingPending(action, normTarget) != null) {
+            showToast("يوجد طلب معلّق بالفعل لهذا الإجراء — يمكنك إلغاؤه من علامة X بجانبه أو من الطلبات المعلّقة.")
+            return
+        }
+        synchronized(inFlightChallengeKeys) {
+            if (key in inFlightChallengeKeys) return
+        }
+        _pendingSendConfirm.value = PendingSendConfirm.Challenge(
+            action = action,
+            detail = detail,
+            targetJson = normTarget
+        )
+    }
+
+    fun dismissPendingSendConfirm() {
+        _pendingSendConfirm.value = null
+    }
+
+    fun confirmPendingSend() {
+        val pendingReq = _pendingSendConfirm.value ?: return
+        _pendingSendConfirm.value = null
+        when (pendingReq) {
+            is PendingSendConfirm.Challenge -> executeChallengeCreation(
+                action = pendingReq.action,
+                detail = pendingReq.detail,
+                normTarget = pendingReq.targetJson
+            )
+            is PendingSendConfirm.PartnerInvite -> executePartnerInviteSend(
+                partnerEmail = pendingReq.partnerEmail,
+                partnerName = pendingReq.partnerName
+            )
+        }
+    }
+
+    private fun executeChallengeCreation(action: String, detail: String, normTarget: String) {
         val key = "$action|$normTarget"
         if (accountability.findExistingPending(action, normTarget) != null) {
             showToast("يوجد طلب معلّق بالفعل لهذا الإجراء — يمكنك إلغاؤه من علامة X بجانبه أو من الطلبات المعلّقة.")
@@ -1384,6 +1446,25 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendPartnerInviteFromThisPhone(partnerEmail: String, partnerName: String) {
+        if (accountability.isLockArmed()) {
+            showToast("القفل مفعّل بالفعل — اطلب فك الارتباط من شريكك الحالي أولاً.")
+            return
+        }
+        val cleanEmail = partnerEmail.trim().lowercase(Locale.ROOT)
+        val cleanName = partnerName.trim()
+        if (!cleanEmail.contains('@') || !cleanEmail.contains('.')) {
+            showToast("أدخل بريد شريك الأمان بشكل صحيح.")
+            return
+        }
+        val ownerEmail = store.get().accountability.ownerAccountEmail.trim().lowercase(Locale.ROOT)
+        if (ownerEmail.isNotBlank() && cleanEmail == ownerEmail) {
+            showToast("لا يمكنك ربط نفسك كشريك أمان — استخدم بريد شخص آخر.")
+            return
+        }
+        _pendingSendConfirm.value = PendingSendConfirm.PartnerInvite(cleanEmail, cleanName)
+    }
+
+    private fun executePartnerInviteSend(partnerEmail: String, partnerName: String) {
         if (accountability.isLockArmed()) {
             showToast("القفل مفعّل بالفعل — اطلب فك الارتباط من شريكك الحالي أولاً.")
             return
