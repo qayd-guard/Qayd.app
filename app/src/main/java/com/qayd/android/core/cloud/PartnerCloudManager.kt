@@ -30,7 +30,9 @@ data class LinkedDeviceItem(
     val ownerEmail: String,
     val appVersion: String,
     val lastSeenAt: String,
-    val hasRecoveryCode: Boolean
+    val hasRecoveryCode: Boolean,
+    val rawDeviceName: String = deviceName,
+    val alias: String = ""
 )
 
 data class IncomingApprovalRequest(
@@ -44,7 +46,8 @@ data class IncomingApprovalRequest(
     val actionLabel: String,
     val targetSha256: String,
     val createdAt: String,
-    val expiresAt: String
+    val expiresAt: String,
+    val rawDeviceName: String = deviceName
 )
 
 data class PartnerAlertItem(
@@ -56,7 +59,9 @@ data class PartnerAlertItem(
     val title: String,
     val body: String,
     val isRead: Boolean,
-    val createdAt: String
+    val createdAt: String,
+    val linkId: String = "",
+    val rawDeviceName: String = deviceName
 )
 
 data class PartnerOverview(
@@ -205,68 +210,28 @@ class PartnerCloudManager(private val store: SecureConfigStore) {
             return PartnerOverview(false, error = resp.error.ifBlank { resp.json.optString("error", "تعذّر تحديث القائمة.") })
         }
 
-        val invites = parseArray(resp.json.optJSONArray("invites")) { o ->
-            val d = o.optJSONObject("devices")
-            PartnerInviteItem(
-                linkId = o.optString("id"),
-                deviceName = d?.optString("device_name").orEmpty().ifBlank { "جهاز قَيد" },
-                deviceCode = d?.optString("device_code").orEmpty(),
-                platform = d?.optString("platform").orEmpty().ifBlank { "windows" },
-                ownerEmail = o.optString("owner_email_lower"),
-                expiresAt = o.optString("invite_expires_at")
-            )
-        }
-        val devices = parseArray(resp.json.optJSONArray("linkedDevices")) { o ->
-            val d = o.optJSONObject("devices")
-            LinkedDeviceItem(
-                linkId = o.optString("id"),
-                deviceName = d?.optString("device_name").orEmpty().ifBlank { "جهاز قَيد" },
-                deviceCode = d?.optString("device_code").orEmpty(),
-                platform = d?.optString("platform").orEmpty().ifBlank { "windows" },
-                ownerEmail = o.optString("owner_email_lower"),
-                appVersion = d?.optString("app_version").orEmpty(),
-                lastSeenAt = d?.optString("last_seen_at").orEmpty(),
-                hasRecoveryCode = o.optBoolean("hasRecoveryCode", false)
-            )
-        }
-        val requests = parseArray(resp.json.optJSONArray("pendingRequests")) { o ->
-            val d = o.optJSONObject("devices")
-            IncomingApprovalRequest(
-                id = o.optString("id"),
-                requestCode = o.optString("request_code"),
-                linkId = o.optString("link_id"),
-                deviceName = d?.optString("device_name").orEmpty().ifBlank { "جهاز قَيد" },
-                deviceCode = d?.optString("device_code").orEmpty(),
-                platform = d?.optString("platform").orEmpty().ifBlank { "windows" },
-                actionType = o.optString("action_type"),
-                actionLabel = o.optString("action_label"),
-                targetSha256 = o.optString("target_sha256"),
-                createdAt = o.optString("created_at"),
-                expiresAt = o.optString("expires_at")
-            )
-        }
-        val alerts = parseArray(resp.json.optJSONArray("alerts")) { o ->
-            val d = o.optJSONObject("devices")
-            PartnerAlertItem(
-                id = o.optString("id"),
-                deviceName = d?.optString("device_name").orEmpty().ifBlank { "جهاز قَيد" },
-                platform = d?.optString("platform").orEmpty(),
-                severity = o.optString("severity", "warning"),
-                category = o.optString("category"),
-                title = o.optString("title"),
-                body = o.optString("body"),
-                isRead = !o.isNull("read_at") && o.optString("read_at").isNotBlank(),
-                createdAt = o.optString("created_at")
-            )
-        }
-        return PartnerOverview(
-            ok = true,
-            invites = invites,
-            linkedDevices = devices,
-            pendingRequests = requests,
-            alerts = alerts,
+        return parsePartnerOverviewJson(
+            json = resp.json,
             needsKeyRotation = store.get().accountability.needsKeyRotationPrompt
         )
+    }
+
+    suspend fun renameLinkedDevice(linkId: String, alias: String): Pair<Boolean, String> {
+        val jwt = ensureFreshAccessToken() ?: return false to "يرجى تسجيل الدخول أولاً."
+        val clean = alias.trim().take(60)
+        val resp = SupabaseClient.postJson(
+            "/functions/v1/partner-link-manage",
+            JSONObject()
+                .put("op", "rename_linked_device")
+                .put("linkId", linkId)
+                .put("alias", clean),
+            bearerJwt = jwt
+        )
+        return if (resp.ok && resp.json.optBoolean("ok", false)) {
+            true to if (clean.isEmpty()) "تمت استعادة اسم الجهاز الأصلي." else "تم حفظ اسم الجهاز: $clean ✓"
+        } else {
+            false to resp.error.ifBlank { resp.json.optString("error", "تعذّر تغيير اسم الجهاز.") }
+        }
     }
 
     suspend fun respondToInvite(linkId: String, accept: Boolean): Pair<Boolean, String> {
@@ -564,7 +529,9 @@ class PartnerCloudManager(private val store: SecureConfigStore) {
         if (devToken.isBlank()) return CloudHttpResponse(false, 0, "", error = "Not registered")
         return SupabaseClient.postJson(
             "/functions/v1/device-sync",
-            JSONObject().put("op", "sync"),
+            JSONObject()
+                .put("op", "sync")
+                .put("appVersion", com.qayd.android.BuildConfig.VERSION_NAME),
             deviceToken = devToken
         )
     }
@@ -629,13 +596,93 @@ class PartnerCloudManager(private val store: SecureConfigStore) {
         return "unchanged"
     }
 
-    private fun <T> parseArray(arr: JSONArray?, mapper: (JSONObject) -> T): List<T> {
-        if (arr == null) return emptyList()
-        return buildList {
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                add(mapper(o))
+    companion object {
+        private fun <T> parseJsonArray(arr: JSONArray?, mapper: (JSONObject) -> T): List<T> {
+            if (arr == null) return emptyList()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    add(mapper(o))
+                }
             }
+        }
+
+        internal fun parsePartnerOverviewJson(json: JSONObject, needsKeyRotation: Boolean = false): PartnerOverview {
+            val invites = parseJsonArray(json.optJSONArray("invites")) { o ->
+                val d = o.optJSONObject("devices")
+                PartnerInviteItem(
+                    linkId = o.optString("id"),
+                    deviceName = d?.optString("device_name").orEmpty().ifBlank { "جهاز قيد" },
+                    deviceCode = d?.optString("device_code").orEmpty(),
+                    platform = d?.optString("platform").orEmpty().ifBlank { "windows" },
+                    ownerEmail = o.optString("owner_email_lower"),
+                    expiresAt = o.optString("invite_expires_at")
+                )
+            }
+            val devices = parseJsonArray(json.optJSONArray("linkedDevices")) { o ->
+                val d = o.optJSONObject("devices")
+                val rawName = d?.optString("device_name").orEmpty().ifBlank { "جهاز قيد" }
+                val alias = o.optString("partner_device_alias").trim()
+                LinkedDeviceItem(
+                    linkId = o.optString("id"),
+                    deviceName = alias.ifBlank { rawName },
+                    deviceCode = d?.optString("device_code").orEmpty(),
+                    platform = d?.optString("platform").orEmpty().ifBlank { "windows" },
+                    ownerEmail = o.optString("owner_email_lower"),
+                    appVersion = d?.optString("app_version").orEmpty(),
+                    lastSeenAt = d?.optString("last_seen_at").orEmpty(),
+                    hasRecoveryCode = o.optBoolean("hasRecoveryCode", false),
+                    rawDeviceName = rawName,
+                    alias = alias
+                )
+            }
+            val requests = parseJsonArray(json.optJSONArray("pendingRequests")) { o ->
+                val d = o.optJSONObject("devices")
+                val pl = o.optJSONObject("partner_links")
+                val rawName = d?.optString("device_name").orEmpty().ifBlank { "جهاز قيد" }
+                val alias = pl?.optString("partner_device_alias").orEmpty().trim()
+                IncomingApprovalRequest(
+                    id = o.optString("id"),
+                    requestCode = o.optString("request_code"),
+                    linkId = o.optString("link_id"),
+                    deviceName = alias.ifBlank { rawName },
+                    deviceCode = d?.optString("device_code").orEmpty(),
+                    platform = d?.optString("platform").orEmpty().ifBlank { "windows" },
+                    actionType = o.optString("action_type"),
+                    actionLabel = o.optString("action_label"),
+                    targetSha256 = o.optString("target_sha256"),
+                    createdAt = o.optString("created_at"),
+                    expiresAt = o.optString("expires_at"),
+                    rawDeviceName = rawName
+                )
+            }
+            val alerts = parseJsonArray(json.optJSONArray("alerts")) { o ->
+                val d = o.optJSONObject("devices")
+                val pl = o.optJSONObject("partner_links")
+                val rawName = d?.optString("device_name").orEmpty().ifBlank { "جهاز قيد" }
+                val alias = pl?.optString("partner_device_alias").orEmpty().trim()
+                PartnerAlertItem(
+                    id = o.optString("id"),
+                    deviceName = alias.ifBlank { rawName },
+                    platform = d?.optString("platform").orEmpty(),
+                    severity = o.optString("severity", "warning"),
+                    category = o.optString("category"),
+                    title = o.optString("title"),
+                    body = o.optString("body"),
+                    isRead = !o.isNull("read_at") && o.optString("read_at").isNotBlank(),
+                    createdAt = o.optString("created_at"),
+                    linkId = o.optString("link_id"),
+                    rawDeviceName = rawName
+                )
+            }
+            return PartnerOverview(
+                ok = true,
+                invites = invites,
+                linkedDevices = devices,
+                pendingRequests = requests,
+                alerts = alerts,
+                needsKeyRotation = needsKeyRotation
+            )
         }
     }
 }

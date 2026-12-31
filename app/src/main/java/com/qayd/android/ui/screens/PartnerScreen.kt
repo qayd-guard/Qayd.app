@@ -416,7 +416,7 @@ fun PartnerScreen(
                                     val signedIn = acc.ownerAccountEmail.isNotBlank() && acc.deviceTokenEnc.isNotBlank()
                                     if (!signedIn) {
                                         Text(
-                                            "سيتم فتح شاشة مستقلة لتسجيل الدخول أو إنشاء الحساب وتأكيده بالكامل قبل العودة إلى هنا.",
+                                            "سيتم فتح شاشة مستقلة لتسجيل الدخول أو إنشاء الحساب وتأكيده بالكامل قبل العودة إلى هنا. يمكنك استخدام نفس البريد لحماية أكثر من جوال أو لابتوب مع بقاء جهاز شريك واحد معتمد للموافقة.",
                                             color = p.textMuted,
                                             fontSize = 12.sp,
                                             lineHeight = 18.sp

@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhoneAndroid
@@ -59,6 +60,7 @@ import com.qayd.android.ui.components.LiquidGlassCard
 import com.qayd.android.ui.components.LiquidIconBadge
 import com.qayd.android.ui.components.PillButton
 import com.qayd.android.ui.components.PillTone
+import com.qayd.android.ui.components.QaydGlassDialog
 import com.qayd.android.ui.theme.LocalQaydPalette
 
 /**
@@ -83,6 +85,7 @@ fun PartnerHubScreen(
     onDecideRequest: (IncomingApprovalRequest, Boolean) -> Unit,
     onShowRecoveryCode: (String, (String) -> Unit) -> Unit,
     onUnlinkDevice: (String) -> Unit,
+    onRenameDevice: (String, String) -> Unit = { _, _ -> },
     onDeleteAlert: (String) -> Unit = {},
     onDeleteAllAlerts: () -> Unit = {},
     onUpgradeToBoth: () -> Unit,
@@ -96,6 +99,8 @@ fun PartnerHubScreen(
     var password by remember { mutableStateOf("") }
     var confirmCriticalReq by remember { mutableStateOf<IncomingApprovalRequest?>(null) }
     var unlinkTarget by remember { mutableStateOf<LinkedDeviceItem?>(null) }
+    var renameTarget by remember { mutableStateOf<LinkedDeviceItem?>(null) }
+    var renameInput by remember { mutableStateOf("") }
     var confirmDeleteAllAlerts by remember { mutableStateOf(false) }
     var recoveryDialogCode by remember { mutableStateOf<String?>(null) }
 
@@ -346,6 +351,18 @@ fun PartnerHubScreen(
                                     fontSize = 11.5.sp
                                 )
                             }
+                            IconButton(
+                                onClick = {
+                                    renameTarget = dev
+                                    renameInput = dev.alias
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "تسمية الجهاز",
+                                    tint = p.accentSky
+                                )
+                            }
                         }
                         Spacer(Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -492,6 +509,50 @@ fun PartnerHubScreen(
             },
             dismissButton = { TextButton(onClick = { confirmCriticalReq = null }) { Text("إلغاء") } }
         )
+    }
+
+    renameTarget?.let { dev ->
+        QaydGlassDialog(
+            title = "تسمية الجهاز المرتبط",
+            subtitle = dev.ownerEmail,
+            onDismiss = { renameTarget = null },
+            footer = {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PillButton(
+                        text = "إلغاء",
+                        onClick = { renameTarget = null },
+                        tone = PillTone.SOFT,
+                        modifier = Modifier.weight(1f)
+                    )
+                    PillButton(
+                        text = "حفظ الاسم",
+                        onClick = {
+                            val id = dev.linkId
+                            val clean = renameInput.trim().take(60)
+                            renameTarget = null
+                            onRenameDevice(id, clean)
+                        },
+                        tone = PillTone.EMERALD,
+                        modifier = Modifier.weight(1.3f)
+                    )
+                }
+            }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "سيظهر هذا الاسم بدلاً من الاسم الأصلي في لوحة الشريك والطلبات والتنبيهات والإشعارات. اتركه فارغاً للعودة لاسم الجهاز الأصلي.",
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp
+                )
+                QaydTextField(
+                    value = renameInput,
+                    onValueChange = { if (it.length <= 60) renameInput = it },
+                    label = "الاسم المخصص (حتى 60 حرفاً)",
+                    leadingIcon = Icons.Rounded.Edit
+                )
+            }
+        }
     }
 
     unlinkTarget?.let { dev ->

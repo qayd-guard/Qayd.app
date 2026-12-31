@@ -25,8 +25,8 @@ android {
         applicationId = "com.qayd.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "2.2.5"
+        versionCode = 10
+        versionName = "2.2.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

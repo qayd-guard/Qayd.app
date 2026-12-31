@@ -336,4 +336,63 @@ class AccountabilityAndStoreRobolectricTest {
         }
         assertFalse(mgr.isAccountChangeLocked())
     }
+
+    @Test
+    fun partnerOverviewReplacesDisplayedNameWithAliasAndFallsBackWhenBlank() {
+        val json = JSONObject().apply {
+            put("linkedDevices", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("id", "link-1")
+                    put("owner_email_lower", "user@example.com")
+                    put("partner_device_alias", "جوال أحمد")
+                    put("devices", JSONObject().apply {
+                        put("device_name", "Samsung SM-S928B")
+                        put("device_code", "DEV1")
+                        put("platform", "android")
+                    })
+                })
+                put(JSONObject().apply {
+                    put("id", "link-2")
+                    put("owner_email_lower", "user@example.com")
+                    put("partner_device_alias", "")
+                    put("devices", JSONObject().apply {
+                        put("device_name", "ASEELO")
+                        put("device_code", "DEV2")
+                        put("platform", "windows")
+                    })
+                })
+            })
+            put("pendingRequests", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("id", "req-1")
+                    put("request_code", "ABCD-1234")
+                    put("link_id", "link-1")
+                    put("action_type", "DISABLE_FLAG")
+                    put("action_label", "تعطيل خيار")
+                    put("devices", JSONObject().put("device_name", "Samsung SM-S928B").put("platform", "android"))
+                    put("partner_links", JSONObject().put("partner_device_alias", "جوال أحمد"))
+                })
+            })
+            put("alerts", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("id", "alert-1")
+                    put("link_id", "link-1")
+                    put("title", "تنبيه عبث")
+                    put("body", "محاولة حذف")
+                    put("devices", JSONObject().put("device_name", "Samsung SM-S928B").put("platform", "android"))
+                    put("partner_links", JSONObject().put("partner_device_alias", "جوال أحمد"))
+                })
+            })
+        }
+
+        val ov = PartnerCloudManager.parsePartnerOverviewJson(json)
+        assertEquals("جوال أحمد", ov.linkedDevices[0].deviceName)
+        assertEquals("Samsung SM-S928B", ov.linkedDevices[0].rawDeviceName)
+        assertEquals("جوال أحمد", ov.linkedDevices[0].alias)
+        assertEquals("ASEELO", ov.linkedDevices[1].deviceName)
+        assertEquals("", ov.linkedDevices[1].alias)
+        assertEquals("جوال أحمد", ov.pendingRequests[0].deviceName)
+        assertEquals("جوال أحمد", ov.alerts[0].deviceName)
+        assertEquals("link-1", ov.alerts[0].linkId)
+    }
 }

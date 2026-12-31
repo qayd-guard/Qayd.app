@@ -1346,6 +1346,43 @@ class QaydViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun renameLinkedDevice(linkId: String, newAlias: String) {
+        val clean = newAlias.trim().take(60)
+        val previous = _partnerOverview.value
+        if (previous.linkedDevices.none { it.linkId == linkId }) return
+
+        // Optimistically replace the displayed device name across devices, requests, and alerts
+        _partnerOverview.value = previous.copy(
+            linkedDevices = previous.linkedDevices.map { dev ->
+                if (dev.linkId == linkId) {
+                    val raw = dev.rawDeviceName.ifBlank { dev.deviceName }
+                    dev.copy(alias = clean, deviceName = clean.ifBlank { raw })
+                } else dev
+            },
+            pendingRequests = previous.pendingRequests.map { req ->
+                if (req.linkId == linkId) {
+                    val raw = req.rawDeviceName.ifBlank { req.deviceName }
+                    req.copy(deviceName = clean.ifBlank { raw })
+                } else req
+            },
+            alerts = previous.alerts.map { a ->
+                if (a.linkId == linkId) {
+                    val raw = a.rawDeviceName.ifBlank { a.deviceName }
+                    a.copy(deviceName = clean.ifBlank { raw })
+                } else a
+            }
+        )
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val (ok, msg) = runCatching { cloud.renameLinkedDevice(linkId, clean) }
+                .getOrElse { false to "تعذّر تغيير اسم الجهاز — تحقق من اتصال الإنترنت." }
+            if (!ok) {
+                _partnerOverview.value = previous
+            }
+            showToast(msg)
+        }
+    }
+
     fun sendPartnerInviteFromThisPhone(partnerEmail: String, partnerName: String) {
         if (accountability.isLockArmed()) {
             showToast("القفل مفعّل بالفعل — اطلب فك الارتباط من شريكك الحالي أولاً.")

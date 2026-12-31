@@ -19,6 +19,7 @@ import com.qayd.android.core.model.BrowserSpec
 import com.qayd.android.core.model.CompiledKeywordEngine
 import com.qayd.android.core.model.DomainRules
 import com.qayd.android.core.model.FocusEvaluator
+import com.qayd.android.core.model.InAppBrowserDetector
 import com.qayd.android.core.model.KeywordMatcher
 import com.qayd.android.core.model.QaydConfig
 import com.qayd.android.core.security.ClockGuard
@@ -98,6 +99,9 @@ class QaydAccessibilityService : AccessibilityService() {
     private var lastBlockAt = 0L
     private var lastBlockKey = ""
     private var lastTreeScanAt = 0L
+    private var lastInAppBrowserScanAt = 0L
+    private var lastActivityPkg: String = ""
+    private var lastActivityClass: String = ""
     private var lastBrowserPkg: String? = null
     private var lastBrowserHost: String? = null
     private var lastBrowserUrl: String? = null
@@ -229,13 +233,19 @@ class QaydAccessibilityService : AccessibilityService() {
         }
 
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != "com.android.systemui") {
+            val stateCls = event.className?.toString().orEmpty()
             if (lastForegroundAppPkg != pkg) {
                 lastForegroundAppPkg = pkg
+                lastActivityPkg = pkg
+                lastActivityClass = stateCls
                 if (pkg !in DomainRules.SUPPORTED_BROWSER_MAP) {
                     lastBrowserPkg = null
                     lastBrowserHost = null
                     lastBrowserUrl = null
                 }
+            } else if (stateCls.isNotBlank()) {
+                lastActivityPkg = pkg
+                lastActivityClass = stateCls
             }
         }
 
@@ -346,6 +356,9 @@ class QaydAccessibilityService : AccessibilityService() {
                 isTamper = false
             )
             return
+        }
+        if (cfg.blockUnsupportedBrowsers && !isSupportedBrowser && pkg !in cachedBrowserPackages) {
+            if (handleUnsupportedInAppBrowser(app, cfg, event, pkg, eventCls)) return
         }
 
         // 6. Inspect secondary split-screen / floating browser windows so Split-Screen cannot bypass blocking!
@@ -897,6 +910,123 @@ class QaydAccessibilityService : AccessibilityService() {
         mainHandler.postDelayed({ performGlobalAction(GLOBAL_ACTION_HOME) }, 100L)
         mainHandler.postDelayed({ performGlobalAction(GLOBAL_ACTION_HOME) }, 260L)
         scope.launch { app.accountabilityManager.sendTamperAlert(reason) }
+    }
+
+    /**
+     * Detects embedded in-app browsers inside Telegram, Tabby, Instagram, X, etc.
+     * Governed by `blockUnsupportedBrowsers`: blocks ONLY when a clear URL bar / browser chrome
+     * or explicit browser Activity is open — keeping checkout, 3DS, OTP, and login screens working.
+     */
+    private fun handleUnsupportedInAppBrowser(
+        app: QaydApplication,
+        cfg: QaydConfig,
+        event: AccessibilityEvent,
+        pkg: String,
+        eventCls: String
+    ): Boolean {
+        val evtType = event.eventType
+        val isStateOrClick = evtType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            evtType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
+            evtType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        if (!isStateOrClick && evtType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return false
+
+        val now = System.currentTimeMillis()
+        if (!isStateOrClick && now - lastInAppBrowserScanAt < 260L) return false
+        lastInAppBrowserScanAt = now
+
+        val effectiveCls = if (evtType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventCls.isNotBlank()) {
+            eventCls
+        } else if (lastActivityPkg == pkg) {
+            lastActivityClass
+        } else {
+            ""
+        }
+
+        val root = rootInActiveWindow
+        val matchingRoot = if (root != null && root.packageName?.toString() == pkg) root else null
+
+        var hasWebView = eventCls.contains("WebView", ignoreCase = true)
+        var explicitBarUrl: String? = null
+        var fallbackHostUrl: String? = null
+        val chromeSb = StringBuilder(256)
+
+        if (matchingRoot != null) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.addLast(matchingRoot)
+            var visited = 0
+            val maxNodes = 90
+            while (queue.isNotEmpty() && visited < maxNodes) {
+                val node = queue.removeFirst()
+                visited++
+                val cls = node.className?.toString().orEmpty()
+                if (cls.contains("WebView", ignoreCase = true)) {
+                    hasWebView = true
+                    // Do NOT descend into webpage DOM so our node budget inspects all toolbar/chrome nodes!
+                    continue
+                }
+                val vid = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+                val rawText = node.text?.toString()?.trim().orEmpty()
+                val rawCd = node.contentDescription?.toString()?.trim().orEmpty()
+
+                if (rawText.isNotEmpty() && rawText.length <= 280) {
+                    if (chromeSb.length < 1600) chromeSb.append(rawText).append(' ')
+                    if (!isPlaceholderHint(rawText, node.hintText?.toString())) {
+                        if (explicitBarUrl == null && InAppBrowserDetector.URL_BAR_VIEW_ID_REGEX.containsMatchIn(vid) &&
+                            InAppBrowserDetector.isLikelyWebHostCandidate(rawText, hasExplicitUrlBarViewId = true)
+                        ) {
+                            explicitBarUrl = rawText
+                        } else if (fallbackHostUrl == null &&
+                            InAppBrowserDetector.isLikelyWebHostCandidate(rawText, hasExplicitUrlBarViewId = false)
+                        ) {
+                            fallbackHostUrl = rawText
+                        }
+                    }
+                }
+                if (rawCd.isNotEmpty() && rawCd.length <= 160 && chromeSb.length < 1600) {
+                    chromeSb.append(rawCd).append(' ')
+                }
+
+                val count = node.childCount
+                if (count > 0) {
+                    val order = if (count <= 6) {
+                        (0 until count)
+                    } else {
+                        listOf(0, 1, 2, count - 1, count - 2, count - 3) + (3 until (count - 3))
+                    }
+                    for (i in order) {
+                        val child = node.getChild(i) ?: continue
+                        if (visited + queue.size < maxNodes) queue.addLast(child)
+                    }
+                }
+            }
+        }
+
+        val chromeTextNorm = if (chromeSb.isNotEmpty()) KeywordMatcher.normalizeText(chromeSb.toString()) else ""
+        val blocked = InAppBrowserDetector.isUnsupportedInAppBrowser(
+            packageName = pkg,
+            activityClass = effectiveCls,
+            hasWebView = hasWebView,
+            detectedUrlFromBar = explicitBarUrl ?: fallbackHostUrl,
+            chromeTextNorm = chromeTextNorm,
+            hasExplicitUrlBarViewId = explicitBarUrl != null
+        )
+        if (!blocked) return false
+
+        triggerBlockInstant(
+            app = app,
+            cfg = cfg,
+            pkg = pkg,
+            category = "متصفح داخلي غير مدعوم",
+            detail = "تم حظر المتصفح الداخلي داخل (${appLabel(pkg)}) — افتح الرابط في أحد المتصفحات المدعومة.",
+            recovery = BlockRecovery.BackWithLoopGuard(
+                pkg = pkg,
+                isBrowser = false,
+                fallbackUrl = null,
+                signature = "inapp_browser|$pkg"
+            ),
+            isTamper = false
+        )
+        return true
     }
 
     private fun handleSocialSectionBlockers(
